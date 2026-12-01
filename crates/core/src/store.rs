@@ -283,7 +283,8 @@ impl Store {
             // Our local placeholder, stored before the echo came, or a message an earlier version could not read: as
             // unknown, or as the text that came with a file.
             // Every lookup by id says `id > 0`, without which the index on it cannot be used.
-            let sql = "UPDATE msg SET body = ?4, type = ?5, quote = COALESCE(quote, ?6)
+            let sql = "UPDATE msg SET type = ?5, quote = COALESCE(quote, ?6),
+                 body = IIF(?4 ->> 't' = 'Voice' AND ?4 ->> 'ms' = 0, json_set(?4, '$.ms', COALESCE(body ->> 'ms', 0)), ?4)
                  WHERE kind = ?1 AND conv = ?2 AND id = ?3 AND id > 0
                  AND (body ->> 'url' LIKE 'local:%' OR body ->> 't' = 'Other'
                  OR (body ->> 't' = 'Text' AND ?4 ->> 't' NOT IN ('Text', 'Other')))";
@@ -682,15 +683,21 @@ mod tests {
     /// The server does not repeat how long our own recording is.
     #[test]
     fn a_recording_keeps_its_length() {
-        let s = store();
         let voice = |url: &str, ms| Body::Voice { url: url.into(), ms };
-        let mut pending = msg(0, 777, 100, "");
-        pending.body = voice("local:1", 2500);
-        s.put_msg(T, &pending, false).unwrap();
-        let mut echo = msg(9, 777, 101, "");
-        echo.body = voice("https://x.dlfl.vn/a", 0);
-        s.put_msg(T, &echo, false).unwrap();
-        assert_eq!(s.msg(T, 9).unwrap().unwrap().body, voice("https://x.dlfl.vn/a", 2500));
+        // The answer to the request and the echo race each other.
+        for echo_first in [true, false] {
+            let s = store();
+            let mut pending = msg(0, 777, 100, "");
+            pending.body = voice("local:1", 2500);
+            s.put_msg(T, &pending, false).unwrap();
+            if !echo_first {
+                s.sent(T, 777, 9).unwrap();
+            }
+            let mut echo = msg(9, 777, 101, "");
+            echo.body = voice("https://x.dlfl.vn/a", 0);
+            s.put_msg(T, &echo, false).unwrap();
+            assert_eq!(s.msg(T, 9).unwrap().unwrap().body, voice("https://x.dlfl.vn/a", 2500), "{echo_first}");
+        }
     }
 
     #[test]
