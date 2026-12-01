@@ -41,7 +41,7 @@ use settings::Settings;
 use std::{path::PathBuf, rc::Rc};
 use zalo_core::Engine;
 
-actions!(zalo, [Dismiss, FocusSearch, Find, NextChat, PreviousChat]);
+actions!(zalo, [Dismiss, FocusSearch, Find, NextChat, PreviousChat, ZoomIn, ZoomOut, ZoomReset]);
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -98,6 +98,8 @@ fn main() {
         if settings.scale != 0 {
             theme::set_scale(settings.scale);
         }
+        #[cfg(windows)]
+        gpui_windows::set_zoom(settings.zoom(), None);
         cx.set_global(settings);
         // A chat is typed and clicked at the same time; the pointer stays visible.
         cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
@@ -110,6 +112,12 @@ fn main() {
             KeyBinding::new("ctrl-shift-tab", PreviousChat, None),
             KeyBinding::new("alt-down", NextChat, None),
             KeyBinding::new("alt-up", PreviousChat, None),
+            KeyBinding::new("ctrl-=", ZoomIn, None),
+            KeyBinding::new("ctrl-+", ZoomIn, None),
+            KeyBinding::new("ctrl-shift-=", ZoomIn, None),
+            KeyBinding::new("ctrl-shift-+", ZoomIn, None),
+            KeyBinding::new("ctrl--", ZoomOut, None),
+            KeyBinding::new("ctrl-0", ZoomReset, None),
         ]);
         theme::apply(cx.global::<Settings>().appearance(cx.window_appearance()), cx);
         images::init(engine.clone(), cx);
@@ -136,6 +144,12 @@ fn main() {
             let open = m.read(cx).open.is_some();
             m.update(cx, |_, cx| cx.emit(if open { Changed::Find } else { Changed::FocusSearch }));
         });
+        let m = model.clone();
+        cx.on_action(move |_: &ZoomIn, cx| m.update(cx, |_, cx| cx.emit(Changed::Zoom(1))));
+        let m = model.clone();
+        cx.on_action(move |_: &ZoomOut, cx| m.update(cx, |_, cx| cx.emit(Changed::Zoom(-1))));
+        let m = model.clone();
+        cx.on_action(move |_: &ZoomReset, cx| m.update(cx, |_, cx| cx.emit(Changed::Zoom(0))));
         let m = model.clone();
         cx.on_action(move |_: &NextChat, cx| m.update(cx, |m, cx| m.step(1, cx)));
         let m = model.clone();

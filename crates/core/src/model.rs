@@ -131,7 +131,7 @@ impl Body {
     /// One-line text for the conversation list, quotes and notifications.
     pub fn preview(&self) -> String {
         match self {
-            Body::Text { text } => one_line(text),
+            Body::Text { text } => one_line(&crate::blocks::plain(text)),
             Body::Photo { caption, .. } if !caption.is_empty() => format!("[Ảnh] {}", one_line(caption)),
             Body::Photo { .. } => "[Ảnh]".into(),
             Body::Sticker { .. } => "[Nhãn dán]".into(),

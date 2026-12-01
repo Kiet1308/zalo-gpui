@@ -1,6 +1,7 @@
 //! UI-free Zalo client: protocol, local store and the engine thread that drives both.
 
 pub mod api;
+pub mod blocks;
 pub mod crypto;
 pub mod download;
 pub mod engine;

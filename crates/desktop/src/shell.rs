@@ -12,9 +12,9 @@ use crate::{
     theme::{Colors, appear, colors, icon, pt},
 };
 use gpui::{
-    AnyElement, AnyView, ClipboardItem, Context, Entity, Focusable, FontWeight, ObjectFit, Pixels, SharedString,
-    StyleRefinement, Subscription, Window, WindowControlArea, anchored, deferred, div, img, point, prelude::*, px,
-    relative,
+    AnyElement, AnyView, ClipboardItem, Context, Entity, Focusable, FontWeight, ObjectFit, Pixels, ScrollDelta,
+    ScrollEvent, SharedString, StyleRefinement, Subscription, Window, WindowControlArea, anchored, deferred, div, img,
+    point, prelude::*, px, relative,
 };
 use gpui_base::{
     TextSelection, TextSelectionLayer,
@@ -39,6 +39,8 @@ pub struct Shell {
     dialog: Option<(AnyView, Subscription)>,
     /// The group being made.
     making: Option<Entity<Picker>>,
+    /// How far the wheel has gone towards the next step of zooming.
+    turned: f32,
     _subs: [Subscription; 4],
 }
 
@@ -98,6 +100,7 @@ impl Shell {
                     search.update(cx, |s, cx| s.focus(window, cx));
                 }
                 Changed::Alert => alert(window, cx),
+                Changed::Zoom(by) => this.zoom(*by, window, cx),
                 Changed::Find => {
                     if let Some(chat) = this.chat.clone() {
                         chat.update(cx, |c, cx| c.open_find(window, cx));
@@ -130,7 +133,31 @@ impl Shell {
         let active = window.is_window_active();
         model.update(cx, |m, _| m.window_active = active);
         let composer = cx.new(|cx| Chat::field(window, cx));
-        Self { model, sidebar, chat: None, composer, next: None, dialog: None, making: None, _subs: subs }
+        Self { model, sidebar, chat: None, composer, next: None, dialog: None, making: None, turned: 0., _subs: subs }
+    }
+
+    fn zoom(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let percent = cx.global::<settings::Settings>().zoom_step(by);
+        settings::set_zoom(percent, window, cx);
+        self.model.update(cx, |m, cx| m.notify_user(format!("Thu phóng {percent}%"), cx));
+    }
+
+    /// Ctrl and the wheel, as in a browser.
+    fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !e.modifiers.control {
+            return;
+        }
+        let up = match e.delta {
+            ScrollDelta::Lines(l) => l.y,
+            ScrollDelta::Pixels(p) => p.y.as_f32() / 60.,
+        };
+        self.turned += up;
+        if self.turned.abs() >= 1. {
+            let by = if self.turned > 0. { 1 } else { -1 };
+            self.turned = 0.;
+            self.zoom(by, window, cx);
+        }
+        cx.stop_propagation();
     }
 
     fn open_dialog(&mut self, which: Dialog, window: &mut Window, cx: &mut Context<Self>) {
@@ -487,6 +514,7 @@ impl Render for Shell {
             .bg(c.bg)
             .text_color(c.text)
             .text_size(pt(14.))
+            .on_scroll(cx.listener(Self::wheel))
             // Ctrl+C reaches this when no input has anything selected.
             .on_action(|_: &Copy, window, cx| {
                 let text = TextSelection::selected_text(window, cx).trim().to_owned();

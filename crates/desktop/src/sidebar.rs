@@ -226,6 +226,10 @@ impl Sidebar {
     }
 
     fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // With Ctrl it zooms.
+        if e.modifiers.control {
+            return;
+        }
         let Some(start) = self.glide.push(e) else { return };
         cx.stop_propagation();
         if start {
@@ -677,6 +681,24 @@ impl Sidebar {
                 .on_click(cx.listener(move |_, _, window, cx| settings::set_theme(choice, window, cx)))
                 .child(label)
         });
+        let percent = format!("{}%", cx.global::<Settings>().zoom());
+        let zooms = [("zoom-out", "−".to_owned(), -1), ("zoom-reset", percent, 0), ("zoom-in", "+".into(), 1)];
+        let zooms = zooms.map(|(id, label, by)| {
+            div()
+                .id(id)
+                .min_w(px(28.))
+                .px_1()
+                .py(px(2.))
+                .rounded_md()
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(c.hover))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.model.update(cx, |_, cx| cx.emit(Changed::Zoom(by)));
+                }))
+                .child(label)
+        });
         let size = match cx.global::<Settings>().scale {
             0 => 100,
             n => n,
@@ -707,6 +729,14 @@ impl Sidebar {
             .gap_3()
             .text_size(pt(12.5))
             .child(div().flex().flex_col().gap_1().child("Giao diện").child(div().flex().gap_1().children(themes)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child("Thu phóng (Ctrl + và −)")
+                    .child(div().flex().items_center().gap_1().children(zooms)),
+            )
             .child(div().flex().flex_col().gap_1().child("Cỡ chữ").child(div().flex().gap_1().children(sizes)))
             .map(|d| self.autostart_row(d, cx))
             .child(switch("sound", "Âm báo tin mới", !cx.global::<Settings>().quiet, &c).on_click(cx.listener(

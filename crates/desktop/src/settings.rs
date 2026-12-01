@@ -19,6 +19,8 @@ pub struct Settings {
     /// Left, top, width, height.
     pub bounds: Option<[f32; 4]>,
     pub maximized: bool,
+    /// Size of everything in percent; 0 in files from before it existed.
+    pub zoom: u32,
     /// Text size in percent; 0 in files from before it existed.
     pub scale: u32,
     /// No sound for new messages.
@@ -52,6 +54,36 @@ impl Settings {
             ThemeChoice::Dark => WindowAppearance::Dark,
         }
     }
+}
+
+/// Steps of Ctrl+ and Ctrl-.
+const ZOOMS: [u32; 10] = [70, 80, 90, 100, 110, 125, 150, 175, 200, 250];
+
+impl Settings {
+    pub fn zoom(&self) -> u32 {
+        if self.zoom == 0 { 100 } else { self.zoom }
+    }
+
+    /// The next size in a direction; the normal one for 0.
+    pub fn zoom_step(&self, by: i32) -> u32 {
+        let now = self.zoom();
+        match by {
+            0 => 100,
+            1.. => ZOOMS.iter().copied().find(|z| *z > now).unwrap_or(now),
+            _ => ZOOMS.iter().rev().copied().find(|z| *z < now).unwrap_or(now),
+        }
+    }
+}
+
+/// Makes everything in the window that large.
+pub fn set_zoom(percent: u32, window: &Window, cx: &mut App) {
+    let s = cx.global_mut::<Settings>();
+    s.zoom = percent;
+    s.save();
+    #[cfg(windows)]
+    gpui_windows::set_zoom(percent, hwnd(window).map(|h| h as isize));
+    #[cfg(not(windows))]
+    let _ = window;
 }
 
 pub fn set_scale(percent: u32, cx: &mut App) {
@@ -158,7 +190,9 @@ pub fn remember_window(window: &Window, cx: &mut App) {
         WindowBounds::Windowed(b) => (b, false),
         WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
     };
-    let f = |p: Pixels| p.as_f32();
+    // As it would be without zooming, which is how a window is opened.
+    let zoom = cx.global::<Settings>().zoom() as f32 / 100.;
+    let f = |p: Pixels| p.as_f32() * zoom;
     let s = cx.global_mut::<Settings>();
     s.bounds = Some([f(b.origin.x), f(b.origin.y), f(b.size.width), f(b.size.height)]);
     s.maximized = maximized;
@@ -189,6 +223,13 @@ fn on_screen(window: &Bounds<Pixels>, screen: &Bounds<Pixels>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_goes_in_steps() {
+        let at = |zoom, by| Settings { zoom, ..Default::default() }.zoom_step(by);
+        assert_eq!((at(0, 1), at(0, -1), at(150, 0)), (110, 90, 100));
+        assert_eq!((at(250, 1), at(70, -1), at(120, 1), at(120, -1)), (250, 70, 125, 110));
+    }
 
     #[test]
     fn lost_screens_are_detected() {

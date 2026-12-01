@@ -122,6 +122,8 @@ pub enum Changed {
     Dismiss,
     FocusSearch,
     Find,
+    /// Everything larger or smaller by a step, or normal again.
+    Zoom(i32),
     Chat(Thread, Rc<std::cell::RefCell<Option<ChatEvent>>>),
 }
 

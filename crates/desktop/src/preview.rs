@@ -177,7 +177,7 @@ pub fn alias(from: &str, to: &str, cx: &mut App) {
     });
 }
 
-fn color(part: Part, dark: bool) -> HighlightStyle {
+pub fn color(part: Part, dark: bool) -> HighlightStyle {
     let rgb = match (part, dark) {
         (Part::Comment, false) => 0x6b7683,
         (Part::Comment, true) => 0x8a95a3,

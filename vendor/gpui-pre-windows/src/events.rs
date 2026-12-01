@@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_USER + 11;
+pub(crate) const WM_GPUI_ZOOM_CHANGED: u32 = WM_USER + 12;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -168,6 +169,7 @@ impl WindowsWindowInner {
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
+            WM_GPUI_ZOOM_CHANGED => self.handle_zoom_changed(handle),
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
@@ -221,10 +223,14 @@ impl WindowsWindowInner {
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
-            minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
-                + boarder_offset.width_offset.get();
-            minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
-                + boarder_offset.height_offset.get();
+            // zalo-gpui: zoomed in, the smallest window must still fit on the screen.
+            let (wide, high) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+            minmax_info.ptMinTrackSize.x = (min_size.width.scale(scale_factor).as_f32() as i32
+                + boarder_offset.width_offset.get())
+            .min(wide * 9 / 10);
+            minmax_info.ptMinTrackSize.y = (min_size.height.scale(scale_factor).as_f32() as i32
+                + boarder_offset.height_offset.get())
+            .min(high * 8 / 10);
         }
         Some(0)
     }
@@ -894,6 +900,24 @@ impl WindowsWindowInner {
         }
     }
 
+    /// zalo-gpui: the window keeps its size, what is in it changes.
+    fn handle_zoom_changed(&self, handle: HWND) -> Option<isize> {
+        let dpi = unsafe { GetDpiForWindow(handle) } as f32;
+        let scale_factor = dpi / USER_DEFAULT_SCREEN_DPI as f32 * crate::zoom();
+        self.state.scale_factor.set(scale_factor);
+        self.state
+            .direct_manipulation
+            .set_scale_factor(scale_factor);
+        let mut rect = RECT::default();
+        unsafe { GetClientRect(handle, &mut rect) }.log_err()?;
+        let device_size = size(
+            DevicePixels(rect.right.max(1)),
+            DevicePixels(rect.bottom.max(1)),
+        );
+        self.handle_size_change(device_size, scale_factor, false);
+        Some(0)
+    }
+
     fn handle_dpi_changed_msg(
         &self,
         handle: HWND,
@@ -903,7 +927,7 @@ impl WindowsWindowInner {
         let new_dpi = wparam.loword() as f32;
 
         let is_maximized = self.state.is_maximized();
-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
+        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32 * crate::zoom();
         self.state.scale_factor.set(new_scale_factor);
         self.state.border_offset.update(handle).log_err();
 

@@ -2,6 +2,7 @@
 
 use crate::{
     audio::AudioHandle,
+    code::{self, Part},
     glide::Glide,
     images,
     model::{ChatEvent, Model},
@@ -13,7 +14,7 @@ use crate::{
     tip::{Tip, tip},
 };
 use gpui::{
-    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FollowMode, FontWeight,
+    AnyElement, AnyView, App, Bounds, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FollowMode, FontWeight,
     HighlightStyle, InteractiveText, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit,
     Pixels, Point, ScrollEvent, SharedString, StyledText, Task, UnderlineStyle, Window, canvas, div, img,
     linear_color_stop, linear_gradient, list, prelude::*, px, relative,
@@ -26,7 +27,11 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-use zalo_core::{Body, Cmd, Kind, Message, Status, Thread, packs, reaction_emoji};
+use zalo_core::{
+    Body, Cmd, Kind, Message, Status, Thread,
+    blocks::{self, Block},
+    packs, reaction_emoji,
+};
 
 /// Past this many loaded messages the oldest are dropped again while the user sits at the bottom.
 const KEEP: usize = 300;
@@ -58,6 +63,23 @@ pub enum Ask {
     },
 }
 
+enum Piece {
+    Text(SharedString, Vec<Range<usize>>),
+    Code { text: SharedString, label: SharedString, marks: Vec<(Range<usize>, Part)> },
+}
+
+fn pieces(text: &str) -> Vec<Piece> {
+    let parts = blocks::blocks(text).into_iter().map(|b| match b {
+        Block::Text(r) => Piece::Text(text[r.clone()].to_owned().into(), text::links(&text[r])),
+        Block::Code { tag, body } => {
+            let (label, body) = (&text[tag], text[body].replace('\t', "    "));
+            let marks = code::tagged(label).map(|l| code::marks(&body, l)).unwrap_or_default();
+            Piece::Code { text: body.into(), label: label.to_owned().into(), marks }
+        }
+    });
+    parts.collect()
+}
+
 /// A message with everything a frame needs already worked out.
 struct Item {
     m: Message,
@@ -68,6 +90,8 @@ struct Item {
     name: SharedString,
     text: SharedString,
     links: Vec<Range<usize>>,
+    /// The parts of a text with code in it; empty for any other.
+    pieces: Vec<Piece>,
     quote: Option<(SharedString, SharedString)>,
     reacts: Option<SharedString>,
 }
@@ -88,6 +112,7 @@ impl Item {
             clock: text::clock(m.ts).into(),
             name: m.from_name.clone().into(),
             links: text::links(&body),
+            pieces: if matches!(m.body, Body::Text { .. }) { pieces(&body) } else { vec![] },
             text: body.into(),
             quote: m.quote.as_ref().map(|q| (q.name.clone().into(), q.text.clone().into())),
             reacts: (!m.reacts.is_empty()).then(|| reacts(&m).into()),
@@ -548,6 +573,10 @@ impl Timeline {
     // ---- scrolling ----
 
     fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // With Ctrl it zooms.
+        if e.modifiers.control {
+            return;
+        }
         let Some(start) = self.glide.push(e) else { return };
         cx.stop_propagation();
         if start {
@@ -734,7 +763,7 @@ impl Timeline {
                     let line = div().flex().flex_wrap().items_end().justify_end().gap_x_3();
                     let body = div().flex_grow(1.).min_w_0().child(self.body(ix, &tone, window, cx));
                     d.child(line.child(body).children(footer))
-                } else if matches!(self.items[ix].m.body, Body::Text { .. }) {
+                } else if matches!(self.items[ix].m.body, Body::Text { .. }) && self.items[ix].pieces.is_empty() {
                     // Short text keeps its time on the same line; long text wraps it below.
                     let text = rich_text(ix, &self.items[ix], &tone).flex_grow(1.).min_w_0().max_w_full();
                     match footer {
@@ -848,6 +877,7 @@ impl Timeline {
     fn body(&self, ix: usize, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let it = &self.items[ix];
         match &it.m.body {
+            Body::Text { .. } if !it.pieces.is_empty() => self.with_code(ix, c, cx),
             Body::Text { .. } => rich_text(ix, it, c).into_any_element(),
             Body::Photo { .. } if !it.album.is_empty() => self.album(ix, c, window, cx),
             Body::Photo { url, thumb, w, h, .. } => {
@@ -1138,6 +1168,69 @@ impl Timeline {
         move |_, _, cx| model.update(cx, |m, cx| m.open_file(&url, &name, open, cx))
     }
 
+    /// A text with code in it.
+    fn with_code(&self, ix: usize, c: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        let dark = c.text.l > 0.5;
+        let parts = self.items[ix].pieces.iter().enumerate().map(|(k, p)| {
+            // Ids of rows and their parts must not meet.
+            let id = ix * 256 + k.min(255);
+            match p {
+                Piece::Text(text, links) => linked(("piece", id), text, links, c).into_any_element(),
+                Piece::Code { text, label, marks } => {
+                    let marks: Vec<_> =
+                        marks.iter().map(|(r, part)| (r.clone(), preview::color(*part, dark))).collect();
+                    let whole = text.clone();
+                    let copy = div()
+                        .id(("copy-code", id))
+                        .p_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c.hover))
+                        .tooltip(tip("Sao chép mã"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(whole.to_string()));
+                            this.model.update(cx, |m, cx| m.notify_user("Đã sao chép mã", cx));
+                        }))
+                        .child(icon("copy", 14., c.muted));
+                    div()
+                        .min_w(px(200.))
+                        .rounded_lg()
+                        .overflow_hidden()
+                        .bg(c.panel)
+                        .border_1()
+                        .border_color(c.border)
+                        .child(
+                            div()
+                                .pl_3()
+                                .pr_1()
+                                .py(px(2.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(c.border)
+                                .text_size(pt(11.))
+                                .text_color(if dark { gpui::rgb(0x8a95a3) } else { gpui::rgb(0x6b7683) })
+                                .child(if label.is_empty() { "mã".into() } else { label.clone() })
+                                .child(copy),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .font_family("Consolas")
+                                .text_size(pt(12.5))
+                                .line_height(relative(1.4))
+                                .text_color(c.text)
+                                .child(SelectableText::new(("code", id), text.clone()).highlights(marks)),
+                        )
+                        .into_any_element()
+                }
+            }
+        });
+        div().flex().flex_col().gap_2().children(parts.collect::<Vec<_>>()).into_any_element()
+    }
+
     /// Says who reacted, and how, when the mouse rests on it.
     fn who_reacted(&self, id: u64, cx: &Context<Self>) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
         let this = cx.weak_entity();
@@ -1234,22 +1327,25 @@ pub fn open_link(url: &str, cx: &mut App) {
 }
 
 fn rich_text(ix: usize, it: &Item, c: &Colors) -> gpui::Div {
+    linked(("sel", ix), &it.text, &it.links, c)
+}
+
+/// Text that can be selected, with links that can be clicked.
+fn linked(id: (&'static str, usize), text: &SharedString, links: &[Range<usize>], c: &Colors) -> gpui::Div {
     let base = div().text_size(pt(14.)).line_height(relative(1.4));
-    if it.links.is_empty() {
-        return base.child(SelectableText::new(("sel", ix), it.text.clone()));
+    if links.is_empty() {
+        return base.child(SelectableText::new(id, text.clone()));
     }
     let style = HighlightStyle {
         color: Some(c.accent),
         underline: Some(UnderlineStyle { thickness: px(1.), color: Some(c.accent), wavy: false }),
         ..Default::default()
     };
-    let text = it.text.clone();
-    let ranges = it.links.clone();
-    let click = move |i: usize, _: &mut Window, cx: &mut App| open_link(&text[ranges[i].clone()], cx);
+    let (whole, ranges) = (text.clone(), links.to_vec());
+    let click = move |i: usize, _: &mut Window, cx: &mut App| open_link(&whole[ranges[i].clone()], cx);
     // The selectable text is what shows; the one on top only takes the clicks on links.
-    let shown =
-        SelectableText::new(("sel", ix), it.text.clone()).highlights(it.links.iter().map(|r| (r.clone(), style)));
-    let taps = InteractiveText::new(("text", ix), StyledText::new(it.text.clone())).on_click(it.links.clone(), click);
+    let shown = SelectableText::new(id, text.clone()).highlights(links.iter().map(|r| (r.clone(), style)));
+    let taps = InteractiveText::new(("text", id.1), StyledText::new(text.clone())).on_click(links.to_vec(), click);
     base.relative().child(shown).child(div().absolute().inset_0().text_color(gpui::transparent_black()).child(taps))
 }
 

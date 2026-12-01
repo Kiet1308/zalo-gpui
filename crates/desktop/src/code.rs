@@ -24,6 +24,8 @@ pub enum Lang {
     /// Comments with a number sign.
     Hash,
     Sql,
+    /// Comments with two dashes.
+    Dashes,
     Json,
     /// `key: value` or `key = value`, with sections.
     Settings,
@@ -35,7 +37,7 @@ pub enum Lang {
 }
 
 /// Every kind of file that is text, by its ending.
-const KINDS: [(Lang, &str); 11] = [
+const KINDS: [(Lang, &str); 12] = [
     (Lang::Prose, " txt text srt vtt rtx nfo "),
     (
         Lang::Braces,
@@ -46,7 +48,8 @@ const KINDS: [(Lang, &str); 11] = [
         Lang::Hash,
         " py pyw rb sh bash zsh fish ps1 psm1 r pl pm jl tcl mk cmake dockerfile makefile gitignore nim ex exs ",
     ),
-    (Lang::Sql, " sql lua hs elm ada vhdl bat cmd "),
+    (Lang::Sql, " sql bat cmd "),
+    (Lang::Dashes, " lua luau hs elm ada adb ads vhdl vhd "),
     (Lang::Json, " json jsonc json5 jsonl ndjson ipynb geojson webmanifest har "),
     (Lang::Settings, " yaml yml toml ini cfg conf config env properties editorconfig reg plist desktop service lock "),
     (Lang::Markup, " xml html htm xhtml svg vue svelte xaml csproj vcxproj rss atom xsd xsl xslt wsdl kml gpx "),
@@ -62,6 +65,36 @@ pub fn lang(name: &str) -> Option<Lang> {
     let ext = name.rsplit_once('.').map_or(name.as_str(), |n| n.1);
     let is = |list: &str| !ext.is_empty() && !ext.contains(' ') && list.contains(&format!(" {ext} "));
     KINDS.iter().find(|k| is(k.1)).map(|k| k.0)
+}
+
+/// What a block of code says it is.
+pub fn tagged(tag: &str) -> Option<Lang> {
+    let tag = tag.to_lowercase();
+    let ext = match tag.as_str() {
+        "" => return None,
+        "javascript" | "node" => "js",
+        "typescript" => "ts",
+        "python" | "python3" => "py",
+        "rust" => "rs",
+        "golang" => "go",
+        "kotlin" => "kt",
+        "ruby" => "rb",
+        "csharp" | "c#" => "cs",
+        "c++" => "cpp",
+        "objective-c" | "objc" => "m",
+        "shell" | "console" | "terminal" => "sh",
+        "powershell" => "ps1",
+        "batch" => "bat",
+        "haskell" => "hs",
+        "perl" => "pl",
+        "elixir" => "ex",
+        "plaintext" | "plain" => "txt",
+        "mysql" | "postgresql" | "postgres" | "sqlite" | "plsql" | "tsql" => "sql",
+        "asm" | "assembly" | "nasm" => "ini",
+        other => other,
+    };
+    // Anything else is most likely some language with braces.
+    Some(lang(ext).unwrap_or(Lang::Braces))
 }
 
 const WORDS: &str = " abstract and as assert async await begin bool boolean break byte case catch char class const \
@@ -133,6 +166,7 @@ fn scan(text: &str, lang: Lang) -> Vec<(Range<usize>, Part)> {
             Lang::Braces => rest.starts_with("//"),
             Lang::Hash => rest.starts_with('#'),
             Lang::Settings => first && (rest.starts_with('#') || rest.starts_with(';') || rest.starts_with("//")),
+            Lang::Dashes => rest.starts_with("--"),
             Lang::Sql => {
                 rest.starts_with("--") || (first && (rest.starts_with("::") || rest.to_lowercase().starts_with("rem ")))
             }
@@ -250,6 +284,16 @@ mod tests {
             [("def", Word), ("f", Key), ("# đây", Comment), ("return", Word), ("'ok'", Text)]
         );
         assert_eq!(named("SELECT a FROM b -- hết", "a.sql"), [("SELECT", Word), ("FROM", Word), ("-- hết", Comment)]);
+    }
+
+    #[test]
+    fn blocks_say_what_they_are() {
+        use Part::*;
+        assert_eq!(tagged("Python"), Some(Lang::Hash));
+        assert_eq!((tagged(""), tagged("cobol")), (None, Some(Lang::Braces)));
+        let text = "local x = 1 -- ừ\nprint(\"hi\")";
+        let got: Vec<_> = marks(text, tagged("lua").unwrap()).into_iter().map(|(r, p)| (&text[r], p)).collect();
+        assert_eq!(got, [("local", Word), ("1", Number), ("-- ừ", Comment), ("print", Key), ("\"hi\"", Text)]);
     }
 
     #[test]

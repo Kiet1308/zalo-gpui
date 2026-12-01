@@ -7042,6 +7042,7 @@ dependencies = [
  "gpui-base",
  "gpui-pre",
  "gpui-pre-platform",
+ "gpui-pre-windows",
  "image",
  "raw-window-handle",
  "serde",

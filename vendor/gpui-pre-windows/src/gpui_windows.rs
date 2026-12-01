@@ -19,6 +19,7 @@ mod util;
 mod vsync;
 mod window;
 mod wrapper;
+mod zoom;
 
 pub(crate) use clipboard::*;
 pub(crate) use destination_list::*;
@@ -39,5 +40,7 @@ pub(crate) use window::*;
 pub(crate) use wrapper::*;
 
 pub use platform::WindowsPlatform;
+pub use zoom::set_zoom;
+pub(crate) use zoom::zoom;
 
 pub(crate) use windows::Win32::Foundation::HWND;
