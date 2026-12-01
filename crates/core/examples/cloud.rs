@@ -21,6 +21,8 @@ struct Run {
     reacts: HashMap<u64, usize>,
     notices: Vec<String>,
     stickers: Vec<zalo_core::Sticker>,
+    packs: Vec<zalo_core::packs::Pack>,
+    pack: HashMap<u64, Vec<zalo_core::Sticker>>,
     saved: HashMap<String, PathBuf>,
     progress: usize,
 }
@@ -57,6 +59,8 @@ impl Run {
             Event::Sent { thread, cli, id } if thread == self.cloud => drop(self.sent.insert(cli, id)),
             Event::Notice(n) => self.notices.push(n),
             Event::Stickers(_, list) => self.stickers = list,
+            Event::Packs(list) => self.packs = list,
+            Event::Pack(id, list) => drop(self.pack.insert(id, list)),
             Event::Transfer { .. } => self.progress += 1,
             Event::Downloaded { url, path, .. } => drop(self.saved.insert(url, path)),
             _ => {}
@@ -93,7 +97,10 @@ impl Run {
             |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or("-".into());
         match self.bodies.get(&id) {
             Some(Body::Photo { url, w, h, .. }) => format!("Photo {w}x{h} at {}", host(url)),
-            Some(Body::File { url, size, .. }) => format!("File {size} bytes at {}", host(url)),
+            Some(Body::File { url, size, name }) => {
+                let ext = name.rsplit('.').next().unwrap_or_default().to_owned();
+                format!("File {size} bytes .{ext} at {}", host(url))
+            }
             Some(Body::Video { url, thumb, w, h, secs }) => {
                 format!("Video {w}x{h}, {secs} s at {}, picture at {}", host(url), host(thumb))
             }
@@ -169,6 +176,8 @@ fn main() {
         reacts: HashMap::new(),
         notices: vec![],
         stickers: vec![],
+        packs: vec![],
+        pack: HashMap::new(),
         saved: HashMap::new(),
         progress: 0,
     };
@@ -201,6 +210,36 @@ fn main() {
             println!("    echo: {}", fw.first().map_or("none".into(), |id| r.echo(*id)));
             order_recall(&mut r, "recall the forwarded video", &fw);
         }
+        // Stickers: one from the search, one from a pack.
+        r.engine.send(Cmd::Stickers("xin chào".into()));
+        r.until(Duration::from_secs(15), |r| !r.stickers.is_empty());
+        r.engine.send(Cmd::Packs);
+        r.until(Duration::from_secs(30), |r| r.packs.len() > 1);
+        let (ours, shop) = (r.packs.iter().filter(|p| p.key.is_empty()).count(), r.packs.len());
+        println!("sticker search {}, packs {shop}, of those only of the account {ours}", r.stickers.len());
+        let mut sent = vec![];
+        for id in r.packs.iter().map(|p| p.id).take(1).chain(r.packs.last().map(|p| p.id)).collect::<Vec<_>>() {
+            r.engine.send(Cmd::Pack(id));
+            r.until(Duration::from_secs(15), |r| r.pack.get(&id).is_some_and(|l| !l.is_empty()));
+            let list = r.pack.get(&id).cloned().unwrap_or_default();
+            println!("    a pack of {}, kinds known {}", list.len(), list.iter().filter(|s| s.kind != 0).count());
+            if let Some(s) = list.first().cloned() {
+                sent.extend(r.send("sticker of a pack", 1, 20, Cmd::SendSticker(cloud, s.clone())));
+                sent.extend(r.send(
+                    "its kind not known",
+                    1,
+                    20,
+                    Cmd::SendSticker(cloud, zalo_core::Sticker { kind: 0, ..s }),
+                ));
+            }
+        }
+        if let Some(s) = r.stickers.last().cloned() {
+            sent.extend(r.send("sticker found by name", 1, 20, Cmd::SendSticker(cloud, s)));
+        }
+        for id in &sent {
+            println!("    echo: {}", r.echo(*id));
+        }
+        order_recall(&mut r, "recall the stickers", &sent);
         std::fs::remove_dir_all(tmp).unwrap();
         return;
     }

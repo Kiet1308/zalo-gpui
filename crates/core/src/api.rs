@@ -103,7 +103,7 @@ impl Api {
         crypto::encode_params(&self.acc.secret, &params.to_string())
     }
 
-    pub(crate) async fn get(&self, service: &str, path: &str, params: Option<Value>) -> Result<Value> {
+    pub async fn get(&self, service: &str, path: &str, params: Option<Value>) -> Result<Value> {
         let sealed = params.map(|p| self.seal(&p)).transpose()?;
         let mut query: Vec<_> = sealed.iter().map(|s| ("params", s.as_str())).collect();
         query.push(("nretry", "0"));

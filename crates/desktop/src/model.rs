@@ -680,6 +680,9 @@ impl Model {
     fn upsert(&mut self, c: Conv) {
         self.rows.retain(|r| r.conv.thread != c.thread);
         self.aside.retain(|r| r.conv.thread != c.thread);
+        if c.removed {
+            return;
+        }
         let list = if c.hidden || c.archived { &mut self.aside } else { &mut self.rows };
         let at = list.partition_point(|r| sort_key(&r.conv) <= sort_key(&c));
         let me = self.me.as_ref().map_or(0, |m| m.id);
@@ -805,6 +808,10 @@ impl Model {
                 self.lists_changed = true;
             }
             Event::Conv(c) => {
+                if c.removed && self.open == Some(c.thread) {
+                    self.open = None;
+                    cx.emit(Changed::App);
+                }
                 self.upsert(c);
                 self.close_hidden(cx);
                 self.lists_changed = true;
@@ -961,6 +968,7 @@ mod tests {
             muted: false,
             hidden: false,
             archived: false,
+            removed: false,
         };
         assert_eq!(preview(&c, 7), "Bạn: chào");
         assert_eq!(preview(&c, 8), "An: chào");
@@ -1037,6 +1045,7 @@ mod tests {
             muted: false,
             hidden: false,
             archived: false,
+            removed: false,
         };
         let mut v = [c(1, false, 9), c(2, true, 1), c(3, false, 10)];
         v.sort_by_key(sort_key);

@@ -37,6 +37,12 @@ fn fit(w: u32, h: u32) -> (u32, u32) {
     (even(w), even(h))
 }
 
+/// What becomes of a video that is encoded.
+pub fn encoded(v: &Info) -> Info {
+    let (w, h) = fit(v.w, v.h);
+    Info { w, h, ..v.clone() }
+}
+
 fn rate(w: u32, h: u32) -> u32 {
     (RATE * w as u64 * h as u64 / (1280 * 720)).clamp(600_000, RATE) as u32
 }

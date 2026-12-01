@@ -11,6 +11,8 @@ pub enum Flag {
     Muted,
     Hidden,
     Archived,
+    /// Until when it is off the list, in milliseconds.
+    Removed,
 }
 
 impl Flag {
@@ -20,6 +22,7 @@ impl Flag {
             Flag::Muted => "muted",
             Flag::Hidden => "hidden",
             Flag::Archived => "archived",
+            Flag::Removed => "removed",
         }
     }
 }
@@ -178,7 +181,9 @@ impl Store {
 
     pub fn convs(&self) -> Result<Vec<Conv>> {
         // Rows without messages only carry flags, such as a muted group that never spoke here.
-        let sql = format!("{CONV_SELECT} WHERE v.last_ts > 0 OR v.pinned ORDER BY v.pinned DESC, v.last_ts DESC");
+        let sql = format!(
+            "{CONV_SELECT} WHERE v.last_ts > v.removed OR v.pinned OR v.hidden ORDER BY v.pinned DESC, v.last_ts DESC"
+        );
         let mut q = self.0.prepare_cached(&sql)?;
         let rows = q.query_map([], conv_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -543,6 +548,11 @@ fn repair(db: &Connection) -> Result<()> {
              ALTER TABLE conv ADD COLUMN archived INTEGER NOT NULL DEFAULT 0; PRAGMA user_version = 3; COMMIT",
         )?;
     }
+    if done < 4 {
+        db.execute_batch(
+            "BEGIN; ALTER TABLE conv ADD COLUMN removed INTEGER NOT NULL DEFAULT 0; PRAGMA user_version = 4; COMMIT",
+        )?;
+    }
     Ok(())
 }
 
@@ -581,11 +591,11 @@ const FIND_COPY: &str =
     AND id > 0 AND id != ?5 AND (id = cli OR ?5 = cli) LIMIT 1";
 
 const CONV_SELECT: &str = "SELECT v.kind, v.id, COALESCE(c.name, ''), COALESCE(c.avatar, ''), v.preview, v.last_ts,
-    v.unread, v.pinned, v.muted, v.hidden, v.archived, (SELECT sender || ' ' || name FROM msg INDEXED BY msg_ts
+    v.unread, v.pinned, v.muted, v.hidden, v.archived, v.last_ts <= v.removed AND NOT v.pinned AND NOT v.hidden, (SELECT sender || ' ' || name FROM msg INDEXED BY msg_ts
     WHERE kind = v.kind AND conv = v.id ORDER BY ts DESC, id DESC LIMIT 1) FROM conv v LEFT JOIN contact c ON c.kind = v.kind AND c.id = v.id";
 
 fn conv_row(r: &Row) -> rusqlite::Result<Conv> {
-    let last: String = r.get::<_, Option<_>>(11)?.unwrap_or_default();
+    let last: String = r.get::<_, Option<_>>(12)?.unwrap_or_default();
     let muted: i64 = r.get(8)?;
     let (from, name) = last.split_once(' ').unwrap_or_default();
     Ok(Conv {
@@ -601,6 +611,7 @@ fn conv_row(r: &Row) -> rusqlite::Result<Conv> {
         muted: muted == 1 || muted > crate::now_ms() as i64 / 1000,
         hidden: r.get(9)?,
         archived: r.get(10)?,
+        removed: r.get(11)?,
     })
 }
 
@@ -750,6 +761,19 @@ mod tests {
         s.flag(T, Flag::Hidden, 1).unwrap();
         assert_eq!((s.contacts(T.kind).unwrap().len(), s.search("chao", 5).unwrap().len()), (0, 0));
         assert!(s.conv(T).unwrap().unwrap().quiet());
+    }
+
+    #[test]
+    fn a_removed_conversation_comes_back_with_the_next_message() {
+        let s = store();
+        s.put_msg(T, &msg(1, 1, 100, "a"), false).unwrap();
+        s.flag(T, Flag::Removed, 150).unwrap();
+        assert!(s.convs().unwrap().is_empty() && s.conv(T).unwrap().unwrap().removed);
+        // Its messages are still there.
+        assert_eq!(s.page(T, None, 5).unwrap().len(), 1);
+        s.put_msg(T, &msg(2, 2, 200, "b"), true).unwrap();
+        let back = s.convs().unwrap();
+        assert_eq!((back.len(), back[0].unread, back[0].removed), (1, 1, false));
     }
 
     #[test]
@@ -907,7 +931,8 @@ mod tests {
             s.put_msg(T, &m, false).unwrap();
         }
         s.0.execute_batch(
-            "ALTER TABLE conv DROP COLUMN hidden; ALTER TABLE conv DROP COLUMN archived; PRAGMA user_version = 0",
+            "ALTER TABLE conv DROP COLUMN hidden; ALTER TABLE conv DROP COLUMN archived;
+             ALTER TABLE conv DROP COLUMN removed; PRAGMA user_version = 0",
         )
         .unwrap();
         drop(s);

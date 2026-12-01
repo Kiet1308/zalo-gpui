@@ -76,6 +76,8 @@ pub enum Cmd {
     Mute(Thread, i64),
     Hide(Thread, bool),
     Archive(Thread, bool),
+    /// Takes a conversation off the list here, until the next message. Nothing is deleted.
+    Remove(Thread),
     /// Four digits that show the hidden conversations, and one to hide right away.
     SetPin(String, Option<Thread>),
     Search(String),
@@ -360,6 +362,8 @@ struct Ctx {
     checked: RefCell<HashSet<u64>>,
     /// Requests made for what is queued, since connecting.
     queue_pages: Cell<u32>,
+    /// Something arrived on this connection.
+    live_seen: Cell<bool>,
     opened: Cell<Option<Thread>>,
     /// Members looked up in the last minutes.
     crowds: RefCell<HashMap<u64, Crowd>>,
@@ -714,6 +718,7 @@ impl Ctx {
             hole: Cell::new(false),
             checked: RefCell::default(),
             queue_pages: Cell::new(0),
+            live_seen: Cell::new(false),
             opened: Cell::new(None),
             crowds: RefCell::default(),
             asked: RefCell::default(),
@@ -887,6 +892,10 @@ impl Ctx {
             match list {
                 Ok(list) => {
                     self.store.set_flags(flag, &list)?;
+                    // Not necessarily anybody we know, and never asked about otherwise.
+                    if flag == Flag::Hidden {
+                        list.iter().for_each(|(t, _)| self.identify(*t));
+                    }
                     counts.push(format!("{flag:?} {}", list.len()));
                 }
                 Err(e) => quiet(&e),
@@ -966,6 +975,7 @@ impl Ctx {
                     crate::log::write("socket ready");
                     self.emit(Event::Net(Net::Online));
                     self.queue_pages.set(0);
+                    self.live_seen.set(false);
                     self.checked.borrow_mut().clear();
                     self.hole.set(self.queue_at(true) == 0);
                     if let Some(w) = self.writer.lock().await.as_mut() {
@@ -994,8 +1004,17 @@ impl Ctx {
     fn frame(self: &Rc<Self>, cmd: u16, sub: u8, data: Value) -> Result<()> {
         let list = |k: &str| data[k].as_array().map(Vec::as_slice).unwrap_or_default();
         match (cmd, sub) {
-            (501 | 551, 0) => self.incoming(list("msgs"), Kind::User, true),
-            (521, 0) => self.incoming(list("groupMsgs"), Kind::Group, true),
+            (501 | 521 | 551, 0) => {
+                let group = cmd == 521;
+                let (msgs, kind) = if group { ("groupMsgs", Kind::Group) } else { ("msgs", Kind::User) };
+                if !self.live_seen.replace(true) {
+                    let keys: Vec<_> = data.as_object().into_iter().flatten().map(|(k, _)| k.as_str()).collect();
+                    crate::log::write(format!("live frame {cmd}: {}", keys.join(" ")));
+                }
+                self.incoming(list(msgs), kind, true)?;
+                // Read, so it need not come again after the next time we were away.
+                self.queue_read(group, &data).map(drop)
+            }
             (510, 1) => self.queued(false, &data, list("msgs")),
             (511, 1) => self.queued(true, &data, list("groupMsgs")),
             (610..=612, _) => {
@@ -1601,6 +1620,12 @@ impl Ctx {
                 self.need_api()?.archive(t, on).await?;
                 self.mark(t, Flag::Archived, on as i64)
             }
+            Cmd::Remove(t) => {
+                self.store.read(t)?;
+                self.mark(t, Flag::Removed, now_ms() as i64)?;
+                self.emit(Event::Notice("Đã bỏ khỏi danh sách, có tin mới sẽ hiện lại".into()));
+                Ok(())
+            }
             Cmd::SetPin(pin, hide) => {
                 let pin = crypto::md5_hex(pin.as_bytes());
                 self.need_api()?.set_pin(&pin).await?;
@@ -2176,7 +2201,8 @@ impl Ctx {
         if link.is_empty() {
             return Err(Error::Other("Máy chủ không nhận video".into()));
         }
-        api.send_video(t, cli, &link, &pic, size, info).await
+        let info = if file == path { info.clone() } else { video::encoded(info) };
+        api.send_video(t, cli, &link, &pic, size, &info).await
     }
 
     async fn send_voice(&self, t: Thread, path: PathBuf, ms: u32) -> Result<()> {

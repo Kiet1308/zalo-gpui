@@ -417,7 +417,7 @@ impl Sidebar {
         let on = |f: fn(&zalo_core::Conv) -> bool| conv.is_some_and(f);
         let (pinned, muted, hidden, archived) =
             (on(|c| c.pinned), on(|c| c.muted), on(|c| c.hidden), on(|c| c.archived));
-        let (unread, no_pin) = (conv.map_or(0, |c| c.unread), m.pin.is_empty());
+        let (unread, no_pin, listed) = (conv.map_or(0, |c| c.unread), m.pin.is_empty(), conv.is_some());
         let c = colors(cx);
         let entry = |id: &'static str, name: &'static str, label: &'static str| {
             div()
@@ -455,7 +455,7 @@ impl Sidebar {
         if muted {
             add(entry("loud", "muted", "Bật thông báo"), Cmd::Mute(thread, 0), cx);
         }
-        let label = if archived { "Bỏ lưu trữ" } else { "Lưu trữ" };
+        let label = if archived { "Chuyển sang mục Ưu tiên" } else { "Chuyển sang mục Khác" };
         if !hidden {
             add(entry("archive", "folder", label), Cmd::Archive(thread, !archived), cx);
         }
@@ -503,6 +503,13 @@ impl Sidebar {
                 cx.notify();
             }))
         });
+        let remove = (!hidden && listed).then(|| {
+            entry("remove", "close", "Bỏ khỏi danh sách").on_click(cx.listener(move |this, _, _, cx| {
+                this.model.read(cx).send(Cmd::Remove(thread));
+                this.menu = None;
+                cx.notify();
+            }))
+        });
         let menu = div()
             .occlude()
             .min_w(px(190.))
@@ -517,6 +524,7 @@ impl Sidebar {
             .children(rows)
             .children(mutes)
             .children(hide)
+            .children(remove)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.menu = None;
                 cx.notify();
@@ -591,7 +599,7 @@ impl Sidebar {
                 let mut labels = vec!["Tất cả".to_owned(), second];
                 let archived = m.archived().count();
                 if archived > 0 || self.chip == 2 {
-                    labels.push(format!("Lưu trữ ({archived})"));
+                    labels.push(format!("Khác ({archived})"));
                 }
                 labels
             }

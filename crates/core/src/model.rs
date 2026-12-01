@@ -46,8 +46,10 @@ pub struct Conv {
     pub muted: bool,
     /// Only shown to whoever knows the PIN.
     pub hidden: bool,
-    /// Out of the way, in a list of its own.
+    /// In the other tab, out of the way.
     pub archived: bool,
+    /// Taken off the list until somebody writes again.
+    pub removed: bool,
 }
 
 impl Conv {
