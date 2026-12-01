@@ -59,18 +59,7 @@ impl Store {
              PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=4194304;",
         )?;
         db.execute_batch(SCHEMA)?;
-        // The phone does not know the server id of our own messages, so its copy is stored under the client id.
-        // Where the real one is here as well, that copy is a duplicate.
-        db.execute(
-            "DELETE FROM msg WHERE id = cli AND id > 0 AND EXISTS (SELECT 1 FROM msg o WHERE o.kind = msg.kind
-             AND o.conv = msg.conv AND o.cli = msg.cli AND o.sender = msg.sender AND o.id > 0 AND o.id != o.cli)",
-            [],
-        )?;
-        // An earlier version took the phone's number for a recalled message to mean a sticker.
-        db.execute(
-            "UPDATE msg SET body = ?1 WHERE type = 'chat.sticker' AND body ->> 't' = 'Sticker' AND body ->> 'id' = 0",
-            [serde_json::to_string(&Body::Recalled)?],
-        )?;
+        repair(&db)?;
         // A send cut off by exit can no longer complete.
         db.execute("UPDATE msg SET status = 4 WHERE status = 0", [])?;
         Ok(Self(db))
@@ -264,21 +253,15 @@ impl Store {
     /// Whether this message is already here under its other id: the server's, or the client's when the phone
     /// did not know the server's. The stored row ends up with the server's.
     fn merge_copy(&self, t: Thread, m: &Message) -> Result<bool> {
-        let same = "kind = ?1 AND conv = ?2 AND cli = ?3 AND sender = ?4 AND id > 0";
         let key = params![t.kind as u8, t.id as i64, m.cli_id as i64, m.from as i64, m.id as i64];
-        let other: Option<i64> = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT id FROM msg WHERE {same} AND id != ?5 AND (id = cli OR ?5 = cli) LIMIT 1"
-            ))?
-            .query_row(key, |r| r.get(0))
-            .optional()?;
+        let other: Option<i64> = self.0.prepare_cached(FIND_COPY)?.query_row(key, |r| r.get(0)).optional()?;
         if other.is_none() {
             return Ok(false);
         }
         if m.id != m.cli_id {
-            let sql = format!("UPDATE OR IGNORE msg SET id = ?5 WHERE {same} AND id = cli");
-            self.0.prepare_cached(&sql)?.execute(key)?;
+            let sql = "UPDATE OR IGNORE msg INDEXED BY msg_cli SET id = ?5
+                 WHERE kind = ?1 AND conv = ?2 AND cli = ?3 AND sender = ?4 AND id > 0 AND id = cli";
+            self.0.prepare_cached(sql)?.execute(key)?;
         }
         Ok(true)
     }
@@ -326,11 +309,8 @@ impl Store {
     }
 
     pub fn last_incoming(&self, t: Thread, me: u64) -> Result<Option<Message>> {
-        let sql = format!(
-            "SELECT {MSG_COLS} FROM msg WHERE kind = ? AND conv = ? AND sender != ? AND id > 0 ORDER BY ts DESC LIMIT 1"
-        );
         let key = params![t.kind as u8, t.id as i64, me as i64];
-        Ok(self.0.prepare_cached(&sql)?.query_row(key, msg_row).optional()?)
+        Ok(self.0.prepare_cached(&last_incoming_sql())?.query_row(key, msg_row).optional()?)
     }
 
     pub fn pending(&self, t: Thread, cli: u64) -> Result<Option<Message>> {
@@ -435,6 +415,42 @@ impl Store {
         Ok(())
     }
 }
+
+/// Corrects what earlier versions stored wrong. Each step runs once per database.
+fn repair(db: &Connection) -> Result<()> {
+    let done: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if done < 1 {
+        // The phone does not know the server id of our own messages, so its copy is stored under the client id.
+        // Where the real one is here as well, that copy is a duplicate. The index is named because the planner
+        // prefers the one on `id`, which reads the whole conversation for every row.
+        db.execute(
+            "DELETE FROM msg WHERE id = cli AND id > 0 AND EXISTS (SELECT 1 FROM msg o INDEXED BY msg_cli
+             WHERE o.kind = msg.kind AND o.conv = msg.conv AND o.cli = msg.cli AND o.sender = msg.sender
+             AND o.id > 0 AND o.id != o.cli)",
+            [],
+        )?;
+        // The phone's number for a recalled message was taken to mean a sticker.
+        db.execute(
+            "UPDATE msg SET body = ?1 WHERE type = 'chat.sticker' AND body ->> 't' = 'Sticker' AND body ->> 'id' = 0",
+            [serde_json::to_string(&Body::Recalled)?],
+        )?;
+        db.execute_batch("PRAGMA user_version = 1")?;
+    }
+    Ok(())
+}
+
+/// Walks back from the newest message; the index on `id` would sort the whole conversation first.
+fn last_incoming_sql() -> String {
+    format!(
+        "SELECT {MSG_COLS} FROM msg INDEXED BY msg_ts
+         WHERE kind = ? AND conv = ? AND sender != ? AND id > 0 ORDER BY ts DESC LIMIT 1"
+    )
+}
+
+/// Finds a message's other copy. See `repair` for why the index is named.
+const FIND_COPY: &str =
+    "SELECT id FROM msg INDEXED BY msg_cli WHERE kind = ?1 AND conv = ?2 AND cli = ?3 AND sender = ?4
+    AND id > 0 AND id != ?5 AND (id = cli OR ?5 = cli) LIMIT 1";
 
 const CONV_SELECT: &str = "SELECT v.kind, v.id, COALESCE(c.name, ''), COALESCE(c.avatar, ''), v.preview, v.last_ts,
     v.unread, v.pinned, v.muted FROM conv v LEFT JOIN contact c ON c.kind = v.kind AND c.id = v.id";
@@ -652,12 +668,35 @@ mod tests {
             m.body = Body::Sticker { id: sticker, cate: 0, kind: 0 };
             s.put_msg(T, &m, false).unwrap();
         }
+        s.0.execute_batch("PRAGMA user_version = 0").unwrap();
         drop(s);
         let page = Store::open(&path).unwrap().page(T, None, 10).unwrap();
         assert_eq!(page.iter().map(|m| m.id).collect::<Vec<_>>(), [555, 9001, 600, 601]);
         assert_eq!(page[2].body, Body::Recalled);
         assert!(matches!(page[3].body, Body::Sticker { id: 22, .. }));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The lookups behind every stored message must not read the whole conversation.
+    #[test]
+    fn hot_lookups_use_a_narrow_index() {
+        let s = store();
+        let plan = |sql: &str| -> String {
+            let mut q = s.0.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let n = q.parameter_count();
+            let args = rusqlite::params_from_iter(std::iter::repeat_n(1, n));
+            let rows = q.query_map(args, |r| r.get::<_, String>(3)).unwrap();
+            rows.map(|r| r.unwrap()).collect::<Vec<_>>().join(" | ")
+        };
+        assert!(plan(FIND_COPY).contains("msg_cli (kind=? AND conv=? AND cli=?"), "{}", plan(FIND_COPY));
+        let pending = "UPDATE msg SET id = 1 WHERE kind = ? AND conv = ? AND cli = ? AND id = 0";
+        assert!(plan(pending).contains("msg_cli (kind=? AND conv=? AND cli=?"), "{}", plan(pending));
+        let page = format!(
+            "SELECT {MSG_COLS} FROM msg WHERE kind = ? AND conv = ? AND (ts, id) < (?, ?) ORDER BY ts DESC, id DESC LIMIT ?"
+        );
+        assert!(plan(&page).contains("msg_ts") && !plan(&page).contains("TEMP B-TREE"), "{}", plan(&page));
+        let last = &last_incoming_sql();
+        assert!(plan(last).contains("msg_ts") && !plan(last).contains("TEMP B-TREE"), "{}", plan(last));
     }
 
     #[test]
