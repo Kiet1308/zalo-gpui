@@ -5,6 +5,8 @@ mod audio;
 mod bench;
 mod chat;
 mod clipboard;
+#[cfg(windows)]
+mod film;
 mod friend;
 mod glide;
 mod group;
@@ -39,6 +41,13 @@ actions!(zalo, [Dismiss, FocusSearch, Find, NextChat, PreviousChat]);
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(windows)]
+    match args.get(1).map(String::as_str) {
+        Some(film::FLAG) => return film::run(),
+        Some(zalo_core::video::FLAG) => return zalo_core::video::work(),
+        _ => {}
+    }
+    zalo_core::video::use_worker();
     let has = |flag: &str| args.iter().any(|a| a == flag);
     // Shows a data folder without touching the network; used to measure and to read old history.
     let offline = args.iter().skip_while(|a| *a != "--offline").nth(1).map(PathBuf::from);

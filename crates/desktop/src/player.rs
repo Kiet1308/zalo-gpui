@@ -529,19 +529,15 @@ impl Render for VideoView {
 #[cfg(windows)]
 mod sys {
     use super::*;
-    use windows::{
-        Win32::{
-            Foundation::{HANDLE, HMODULE, HWND, RECT},
-            Graphics::{
-                Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
-                Direct3D11::*,
-                DirectComposition::*,
-                Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice, IDXGIDevice3},
-            },
-            Media::MediaFoundation::*,
-            System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
-        },
-        core::{BSTR, Interface, Result, implement},
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::windows::process::CommandExt,
+        process::{Child, ChildStdin, Command, Stdio},
+        sync::{Arc, Mutex},
+    };
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE, HWND},
+        Graphics::DirectComposition::*,
     };
 
     pub enum Event {
@@ -555,111 +551,102 @@ mod sys {
         Failed,
     }
 
-    #[implement(IMFMediaEngineNotify)]
-    struct Listener(async_channel::Sender<Event>);
-
-    impl IMFMediaEngineNotify_Impl for Listener_Impl {
-        fn EventNotify(&self, event: u32, _: usize, _: u32) -> Result<()> {
-            let said = match MF_MEDIA_ENGINE_EVENT(event as i32) {
-                MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => Event::Known,
-                MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => Event::Shown,
-                MF_MEDIA_ENGINE_EVENT_PLAYING => Event::Playing,
-                MF_MEDIA_ENGINE_EVENT_PAUSE => Event::Paused,
-                MF_MEDIA_ENGINE_EVENT_WAITING => Event::Waiting,
-                MF_MEDIA_ENGINE_EVENT_ENDED => Event::Ended,
-                MF_MEDIA_ENGINE_EVENT_ERROR => Event::Failed,
-                _ => return Ok(()),
-            };
-            let _ = self.0.try_send(said);
-            Ok(())
-        }
+    /// What the decoding process has told.
+    #[derive(Default)]
+    struct Told {
+        size: Option<(u32, u32)>,
+        /// A handle that belongs to this process.
+        surface: Option<isize>,
+        at: f64,
+        total: f64,
     }
 
     struct Screen {
-        device: IDCompositionDevice,
+        device: IDCompositionDesktopDevice,
         target: IDCompositionTarget,
-        visual: IDCompositionVisual,
+        visual: IDCompositionVisual2,
     }
+
+    // SAFETY: DirectComposition may be used from any thread.
+    unsafe impl Send for Screen {}
 
     pub struct Player {
-        engine: IMFMediaEngineEx,
-        // The engine draws with it.
-        d3d: ID3D11Device,
-        _manager: IMFDXGIDeviceManager,
+        child: Child,
+        input: ChildStdin,
+        told: Arc<Mutex<Told>>,
         screen: Option<Screen>,
-        at: RECT,
-    }
-
-    // SAFETY: the media engine, Direct3D (with its lock on) and DirectComposition may be used from any thread.
-    unsafe impl Send for Player {}
-
-    fn device(kind: D3D_DRIVER_TYPE, flags: D3D11_CREATE_DEVICE_FLAG) -> Result<ID3D11Device> {
-        let mut device = None;
-        // SAFETY: the device is written to a local variable.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                kind,
-                HMODULE::default(),
-                flags | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                None,
-            )?;
-        }
-        device.ok_or_else(windows::core::Error::empty)
+        /// In physical pixels: left, top, width, height.
+        at: [i32; 4],
     }
 
     impl Player {
         /// Blocks for a moment; not for the main thread. `source` is a path or an address.
         pub fn open(source: &str, events: async_channel::Sender<Event>) -> Option<Self> {
-            Self::start(source, events).ok()
-        }
-
-        fn start(source: &str, events: async_channel::Sender<Event>) -> Result<Self> {
-            // SAFETY: plain object creation; everything handed over is counted.
-            unsafe {
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| _ = MFStartup(MF_VERSION, MFSTARTUP_FULL));
-                let d3d = device(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
-                    .or_else(|_| device(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_FLAG(0)))?;
-                let _ = d3d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
-                let (mut token, mut manager) = (0, None);
-                MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
-                let manager = manager.ok_or_else(windows::core::Error::empty)?;
-                manager.ResetDevice(&d3d, token)?;
-                let mut how = None;
-                MFCreateAttributes(&mut how, 3)?;
-                let how = how.ok_or_else(windows::core::Error::empty)?;
-                let listener: IMFMediaEngineNotify = Listener(events).into();
-                how.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &listener)?;
-                how.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
-                how.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
-                let factory: IMFMediaEngineClassFactory =
-                    CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
-                let engine: IMFMediaEngineEx = factory.CreateInstance(0, &how)?.cast()?;
-                engine.SetAutoPlay(false)?;
-                engine.SetSource(&BSTR::from(source))?;
-                Ok(Self { engine, d3d, _manager: manager, screen: None, at: RECT::default() })
-            }
-        }
-
-        /// Puts the picture on a layer of the window, above everything else in it.
-        pub fn attach(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
-            let attach = || -> Result<Screen> {
-                // SAFETY: the window belongs to this program and outlives the layer.
-                unsafe {
-                    // Only possible once the size is known.
-                    self.engine.EnableWindowlessSwapchainMode(true)?;
-                    let handle: HANDLE = self.engine.GetVideoSwapchainHandle()?;
-                    if handle.is_invalid() {
-                        return Err(windows::core::Error::empty());
+            // CREATE_NO_WINDOW. The source is not among the arguments, which every program can read.
+            let mut child = Command::new(std::env::current_exe().ok()?)
+                .arg(crate::film::FLAG)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .ok()?;
+            let (mut input, output) = (child.stdin.take()?, child.stdout.take()?);
+            writeln!(input, "{}\n{}", std::process::id(), source.replace(['\r', '\n'], "")).ok()?;
+            let told = Arc::new(Mutex::new(Told::default()));
+            let heard = told.clone();
+            let listen = move || {
+                for line in BufReader::new(output).lines().map_while(std::io::Result::ok) {
+                    let words: Vec<&str> = line.split(' ').collect();
+                    let mut told = heard.lock().unwrap_or_else(|e| e.into_inner());
+                    let event = match words.as_slice() {
+                        ["size", w, h] => {
+                            told.size = w.parse().ok().zip(h.parse().ok());
+                            Event::Known
+                        }
+                        ["surface", handle] => {
+                            told.surface = handle.parse().ok();
+                            Event::Shown
+                        }
+                        ["at", at, total] => {
+                            (told.at, told.total) = (at.parse().unwrap_or(0.), total.parse().unwrap_or(0.));
+                            continue;
+                        }
+                        ["playing"] => Event::Playing,
+                        ["paused"] => Event::Paused,
+                        ["waiting"] => Event::Waiting,
+                        ["ended"] => Event::Ended,
+                        _ => Event::Failed,
+                    };
+                    drop(told);
+                    if events.send_blocking(event).is_err() {
+                        return;
                     }
-                    let dxgi: IDXGIDevice = self.d3d.cast()?;
-                    let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+                }
+                // It ended by itself, which it never should.
+                let _ = events.send_blocking(Event::Failed);
+            };
+            std::thread::Builder::new().name("video".into()).stack_size(128 << 10).spawn(listen).ok()?;
+            Some(Self { child, input, told, screen: None, at: [0; 4] })
+        }
+
+        fn say(&self, line: std::fmt::Arguments) {
+            // Fails only once the other process is gone, which is reported as such.
+            let _ = writeln!(&self.input, "{line}");
+        }
+
+        fn told(&self) -> std::sync::MutexGuard<'_, Told> {
+            self.told.lock().unwrap_or_else(|e| e.into_inner())
+        }
+
+        /// Puts the picture on a layer of the window, above everything else in it. False while there is none.
+        pub fn attach(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+            let Some(handle) = self.told().surface.take() else { return false };
+            let handle = HANDLE(handle as _);
+            // SAFETY: the window belongs to this program, and the handle was made for it.
+            let screen = || -> windows::core::Result<Screen> {
+                unsafe {
+                    let device: IDCompositionDesktopDevice =
+                        DCompositionCreateDevice2(None::<&windows::core::IUnknown>)?;
                     let target = device.CreateTargetForHwnd(HWND(hwnd), true)?;
                     let visual = device.CreateVisual()?;
                     let surface = device.CreateSurfaceFromHandle(handle)?;
@@ -668,8 +655,10 @@ mod sys {
                     Ok(Screen { device, target, visual })
                 }
             };
-            if self.screen.is_none() {
-                self.screen = attach().ok();
+            self.screen = screen().ok();
+            // SAFETY: the surface holds on to what is behind the handle.
+            unsafe {
+                let _ = CloseHandle(handle);
             }
             self.screen.is_some()
         }
@@ -688,114 +677,62 @@ mod sys {
 
         /// Where the picture goes, in logical pixels.
         pub fn place(&mut self, b: Bounds<Pixels>, scale: f32) {
-            let Some(s) = &self.screen else { return };
             let px = |v: Pixels| (v.as_f32() * scale).round() as i32;
-            let at = RECT { left: px(b.left()), top: px(b.top()), right: px(b.right()), bottom: px(b.bottom()) };
+            let at = [px(b.left()), px(b.top()), px(b.right()) - px(b.left()), px(b.bottom()) - px(b.top())];
+            let Some(s) = &self.screen else { return };
             if at == self.at {
                 return;
             }
-            self.at = at;
-            let inner = RECT { left: 0, top: 0, right: at.right - at.left, bottom: at.bottom - at.top };
-            // SAFETY: the rectangles outlive the calls.
+            // SAFETY: plain calls.
             unsafe {
-                let _ = self.engine.UpdateVideoStream(None, Some(&inner), None);
-                let _ = s.visual.SetOffsetX2(at.left as f32);
-                let _ = s.visual.SetOffsetY2(at.top as f32);
+                let _ = s.visual.SetOffsetX2(at[0] as f32);
+                let _ = s.visual.SetOffsetY2(at[1] as f32);
                 let _ = s.device.Commit();
             }
+            self.at = at;
+            self.say(format_args!("area {} {}", at[2], at[3]));
         }
 
         pub fn size(&self) -> Option<(u32, u32)> {
-            let (mut w, mut h) = (0, 0);
-            // SAFETY: writes to local variables.
-            unsafe { self.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h)) }.ok()?;
-            (w > 0 && h > 0).then_some((w, h))
+            self.told().size
         }
 
         pub fn play(&self, on: bool) {
-            // SAFETY: plain call.
-            let _ = unsafe { if on { self.engine.Play() } else { self.engine.Pause() } };
+            self.say(format_args!("{}", if on { "play" } else { "pause" }));
         }
 
         pub fn seek(&self, secs: f64) {
-            // SAFETY: plain call.
-            let _ = unsafe { self.engine.SetCurrentTime(secs) };
+            self.told().at = secs;
+            self.say(format_args!("seek {secs:.3}"));
         }
 
         pub fn volume(&self, volume: f32, muted: bool) {
-            // SAFETY: plain calls.
-            unsafe {
-                let _ = self.engine.SetVolume(volume as f64);
-                let _ = self.engine.SetMuted(muted);
-            }
+            self.say(format_args!("volume {volume} {}", muted as u8));
         }
 
         pub fn rate(&self, rate: f64) {
-            // SAFETY: plain call.
-            let _ = unsafe { self.engine.SetPlaybackRate(rate) };
+            self.say(format_args!("rate {rate}"));
         }
 
         /// Seconds played, and in all. 0 while unknown.
         pub fn position(&self) -> (f64, f64) {
-            // SAFETY: plain calls.
-            let (at, total) = unsafe { (self.engine.GetCurrentTime(), self.engine.GetDuration()) };
-            let known = |v: f64| if v.is_finite() && v > 0. { v } else { 0. };
-            (known(at), known(total))
+            let told = self.told();
+            (told.at, told.total)
         }
     }
 
     impl Drop for Player {
         fn drop(&mut self) {
             self.hide();
-            // SAFETY: last use of all of them.
-            unsafe {
-                let _ = self.engine.SetSource(&BSTR::new());
-                let _ = self.engine.Shutdown();
-                // Without these the driver holds on to what it allocated for the pictures.
-                if let Ok(context) = self.d3d.GetImmediateContext() {
-                    context.ClearState();
-                    context.Flush();
-                }
-                if let Ok(dxgi) = self.d3d.cast::<IDXGIDevice3>() {
-                    dxgi.Trim();
+            if let Some(handle) = self.told().surface.take() {
+                // SAFETY: never used, so it is still ours.
+                unsafe {
+                    let _ = CloseHandle(HANDLE(handle as _));
                 }
             }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::time::Instant;
-
-        /// `ZALO_VIDEO=<file or address> cargo test -p zalo-desktop player -- --ignored --nocapture`
-        #[test]
-        #[ignore]
-        fn plays() {
-            let source = std::env::var("ZALO_VIDEO").expect("ZALO_VIDEO");
-            let (tx, rx) = async_channel::unbounded();
-            let start = Instant::now();
-            let p = Player::open(&source, tx).expect("opens");
-            p.volume(0., true);
-            p.play(true);
-            let mut shown = false;
-            while start.elapsed() < Duration::from_secs(12) {
-                match rx.try_recv() {
-                    Ok(Event::Known) => println!("{:?} after {:?}", p.size(), start.elapsed()),
-                    Ok(Event::Shown) => {
-                        println!("first picture after {:?}", start.elapsed());
-                        shown = true;
-                    }
-                    Ok(Event::Failed) => panic!("failed after {:?}", start.elapsed()),
-                    Ok(_) => {}
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
-                }
-                if shown && p.position().0 > 1. {
-                    break;
-                }
-            }
-            println!("{:?} after {:?}", p.position(), start.elapsed());
-            assert!(shown && p.position().0 > 0.5);
+            // Nothing in there is worth waiting for.
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
     }
 }

@@ -1,10 +1,11 @@
 //! Makes a video file into one that plays on every phone, with the encoder of the graphics card.
 
 use crate::{Error, Result};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// What a video message says about the video.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Info {
     pub w: u32,
     pub h: u32,
@@ -154,17 +155,107 @@ mod sys {
     }
 }
 
+/// Makes a program that calls `work` early on do the work instead of sending anything.
+pub const FLAG: &str = "--video";
+
+/// Whether this program has been told to call `work` when started with `FLAG`.
+static WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// From now on videos are handled by another process of this program, which gives back all memory when it ends.
+pub fn use_worker() {
+    WORKER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[derive(Serialize, Deserialize)]
+enum Job {
+    Look { path: PathBuf, thumb: PathBuf },
+    Make { path: PathBuf, info: Info, dir: PathBuf },
+}
+
+#[derive(Serialize, Deserialize)]
+enum Reply {
+    Info(Info),
+    Made(PathBuf),
+    Part(f64),
+    Failed(String),
+}
+
+/// What a process started with `FLAG` does: one job from its input, answers on its output.
+#[cfg(windows)]
+pub fn work() {
+    use std::io::Write;
+    fn say(r: &Reply) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{}", serde_json::to_string(r).unwrap_or_default());
+        let _ = out.flush();
+    }
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+    let done = match serde_json::from_str(&line) {
+        Ok(Job::Look { path, thumb }) => sys::look(&path, &thumb).map(Reply::Info),
+        Ok(Job::Make { path, info, dir }) => {
+            sys::playable(&path, &info, &dir, |p| say(&Reply::Part(p))).map(Reply::Made)
+        }
+        Err(e) => Err(e.into()),
+    };
+    say(&done.unwrap_or_else(|e| Reply::Failed(e.to_string())));
+}
+
+#[cfg(windows)]
+fn ask(job: &Job, progress: impl Fn(f64)) -> Result<Reply> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+    };
+    // CREATE_NO_WINDOW
+    let mut child = Command::new(std::env::current_exe()?)
+        .arg(FLAG)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()?;
+    let mut last = Err(Error::Other("Không đọc được video".into()));
+    if let (Some(mut input), Some(output)) = (child.stdin.take(), child.stdout.take()) {
+        writeln!(input, "{}", serde_json::to_string(job)?)?;
+        for line in BufReader::new(output).lines().map_while(std::io::Result::ok) {
+            match serde_json::from_str(&line) {
+                Ok(Reply::Part(p)) => progress(p),
+                Ok(Reply::Failed(e)) => last = Err(Error::Other(e)),
+                Ok(reply) => last = Ok(reply),
+                Err(_) => {}
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    last
+}
+
 /// Size, length and a picture of a video. Blocks for a moment.
 #[cfg(windows)]
 pub fn look(path: &Path, thumb: &Path) -> Result<Info> {
-    sys::look(path, thumb)
+    if !WORKER.load(std::sync::atomic::Ordering::Relaxed) {
+        return sys::look(path, thumb);
+    }
+    match ask(&Job::Look { path: path.to_owned(), thumb: thumb.to_owned() }, |_| {})? {
+        Reply::Info(i) => Ok(i),
+        _ => Err(Error::Other("Không đọc được video".into())),
+    }
 }
 
 /// The file itself when phones can play it, else a smaller one in `dir`. Blocks for as long as encoding takes;
 /// `progress` goes from 0 to 1.
 #[cfg(windows)]
 pub fn playable(path: &Path, info: &Info, dir: &Path, progress: impl Fn(f64) + Send + 'static) -> Result<PathBuf> {
-    sys::playable(path, info, dir, progress)
+    if !WORKER.load(std::sync::atomic::Ordering::Relaxed) {
+        return sys::playable(path, info, dir, progress);
+    }
+    let job = Job::Make { path: path.to_owned(), info: info.clone(), dir: dir.to_owned() };
+    match ask(&job, progress)? {
+        Reply::Made(p) => Ok(p),
+        _ => Err(Error::Other("Không nén được video".into())),
+    }
 }
 
 #[cfg(not(windows))]

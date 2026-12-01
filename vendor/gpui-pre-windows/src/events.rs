@@ -494,6 +494,7 @@ impl WindowsWindowInner {
         lparam: LPARAM,
     ) -> Option<isize> {
         unsafe { SetCapture(handle) };
+        self.finish_composition(handle);
 
         let Some(mut func) = self.state.callbacks.input.take() else {
             return Some(1);
@@ -729,6 +730,18 @@ impl WindowsWindowInner {
                     .ok()
                     .log_err();
             }
+        }
+    }
+
+    /// zalo-gpui: the word being composed is finished where it was begun, before a click makes the text field hold
+    /// something else. Must not be called while the application is being updated, as the answer comes as a message.
+    fn finish_composition(&self, handle: HWND) {
+        if let Some(ctx) = ImeContext::get(handle)
+            && unsafe { ImmGetCompositionStringW(*ctx, GCS_COMPSTR, None, 0) } > 0
+        {
+            unsafe { ImmNotifyIME(*ctx, NI_COMPOSITIONSTR, CPS_COMPLETE, 0) }
+                .ok()
+                .log_err();
         }
     }
 
