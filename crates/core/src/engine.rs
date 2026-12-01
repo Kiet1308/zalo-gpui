@@ -2488,6 +2488,36 @@ mod tests {
         let seen = serde_json::json!({ "msgId": "16", "seenUids": ["1"] });
         cx.receipt(t, &seen, Status::Seen).unwrap();
         assert_eq!(unread(), 0);
+        // Muted ones count for themselves, but call for no attention.
+        missed();
+        cx.store.flag(t, Flag::Muted, 1).unwrap();
+        catch_up(&[raw(17, 5, 170)]);
+        assert_eq!((unread(), missed()), (1, 0));
+        drop(cx);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn holes_and_the_queue_are_remembered() {
+        let (cx, _rx, dir) = ctx("queue");
+        let cx = Rc::new(cx);
+        let group = |id: u64, ts: i64| {
+            let mut m = raw(id, 5, ts);
+            m["idTo"] = "9".into();
+            m
+        };
+        let gap = || cx.store.get("gap:9").unwrap_or_default();
+        cx.incoming(&[group(1, 100)], Kind::Group, false).unwrap();
+        assert_eq!(gap(), "");
+        // Nothing lost, so nothing to fill in later.
+        cx.incoming(&[group(2, 200)], Kind::Group, false).unwrap();
+        assert_eq!(gap(), "");
+        let data = serde_json::json!({ "lastActionId": "77", "more": 0, "queueStatus": { "511_1": { "evict": 1 } } });
+        cx.queued(true, &data, &[group(3, 300), group(4, 400)]).unwrap();
+        // What is missing lies after the last message from before.
+        assert_eq!((gap().as_str(), cx.queue_at(true), cx.queue_at(false)), ("200", 77, 0));
+        cx.queue_read(true, &serde_json::json!({ "lastActionId": "50" })).unwrap();
+        assert_eq!(cx.queue_at(true), 77);
         drop(cx);
         std::fs::remove_dir_all(dir).unwrap();
     }
