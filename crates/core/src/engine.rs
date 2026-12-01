@@ -12,7 +12,7 @@ use crate::{
     store::{Flag, Store},
     str_of, sync, unwrap_json,
     vault::{self, Session},
-    video,
+    video, zip,
 };
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -103,6 +103,8 @@ pub enum Cmd {
         id: u64,
         to: Vec<Thread>,
     },
+    /// Everything in a folder, as one file.
+    SendFolder(Thread, PathBuf),
     /// Videos that play inside the conversation.
     SendVideos(Thread, Vec<PathBuf>),
     /// A recording and its length in milliseconds.
@@ -1669,6 +1671,7 @@ impl Ctx {
                 Ok(())
             }
             Cmd::Forward { from, id, to } => self.forward(from, id, to).await,
+            Cmd::SendFolder(t, dir) => self.send_folder(t, dir).await,
             Cmd::SendVideos(t, files) => self.send_videos(t, files).await,
             Cmd::SendVoice(t, path, ms) => self.send_voice(t, path, ms).await,
             Cmd::Requests => self.reload_requests().await,
@@ -1942,11 +1945,14 @@ impl Ctx {
                 self.send_videos(t, vec![path]).await
             }
             Body::Photo { url, .. } | Body::File { url, .. } => {
-                let Some(path) = self.store.own_file(&url).filter(|p| p.is_file()) else {
+                let Some(path) = self.store.own_file(&url).filter(|p| p.exists()) else {
                     return Err(Error::Other("Hãy chọn lại tệp để gửi".into()));
                 };
                 self.store.discard(t, cli)?;
                 self.emit(Event::Discarded { thread: t, cli });
+                if path.is_dir() {
+                    return self.send_folder(t, path).await;
+                }
                 self.send_files(t, vec![path]).await
             }
             _ => Err(Error::Other("Không gửi lại được loại tin này".into())),
@@ -2046,6 +2052,50 @@ impl Ctx {
         let dir = std::env::temp_dir().join("zalo-gpui").join(format!("fw-{}", self.next_cli()));
         let progress = |done, total| self.emit(Event::Transfer { url: url.to_owned(), done, total });
         download::save(&self.media, source, &dir, name, progress).await
+    }
+
+    async fn send_folder(&self, t: Thread, dir: PathBuf) -> Result<()> {
+        let name = format!("{}.zip", dir.file_name().map_or("folder".into(), |n| n.to_string_lossy()));
+        let source = dir.clone();
+        let (_, size) = tokio::task::spawn_blocking(move || zip::measure(&source)).await.unwrap_or_default();
+        let url = format!("local:{}", self.next_cli());
+        self.store.set(&url, &dir.to_string_lossy())?;
+        let body = Body::File { url: url.clone(), name: name.clone(), size };
+        let cli = self.pending(t, body, "share.file", None)?;
+        let temp = std::env::temp_dir().join("zalo-gpui").join(format!("folder-{cli}"));
+        let res = async {
+            std::fs::create_dir_all(&temp)?;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let out = temp.join(&name);
+            let target = out.clone();
+            let mut work = tokio::task::spawn_blocking(move || {
+                // Not for every block: the window shows no more than this anyway.
+                let last = Cell::new(0);
+                zip::pack(&dir, &target, |done, total| {
+                    if done - last.get() > 4 << 20 {
+                        last.set(done);
+                        let _ = tx.send((done, total));
+                    }
+                })
+            });
+            let count = loop {
+                tokio::select! {
+                    done = &mut work => break done.unwrap_or_else(|_| Err(Error::Other("zip worker".into())))?,
+                    Some((done, total)) = rx.recv() => {
+                        self.emit(Event::Transfer { url: url.clone(), done, total });
+                    }
+                }
+            };
+            let mut up = self.upload(t, cli, &url, &out, None).await?;
+            // 2: a folder, which other clients can look into.
+            up.params.insert("fType".into(), 2.into());
+            up.params.insert("fileCount".into(), count.into());
+            self.need_api()?.send_uploaded(t, up).await
+        }
+        .await;
+        let _ = std::fs::remove_dir_all(temp);
+        self.emit(Event::Stopped(url));
+        self.settle(t, cli, res)
     }
 
     async fn send_videos(&self, t: Thread, files: Vec<PathBuf>) -> Result<()> {

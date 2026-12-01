@@ -142,9 +142,9 @@ mod tests {
     fn folders_are_packed_and_can_be_read_back() {
         let dir = std::env::temp_dir().join(format!("zalo-zip-{}", std::process::id()));
         let source = dir.join("Tài liệu");
-        std::fs::create_dir_all(source.join("con/empty")).unwrap();
+        std::fs::create_dir_all(source.join("trong/rong")).unwrap();
         std::fs::write(source.join("a.txt"), "xin chào ".repeat(500)).unwrap();
-        std::fs::write(source.join("con/b.jpg"), [7u8; 300]).unwrap();
+        std::fs::write(source.join("trong/b.jpg"), [7u8; 300]).unwrap();
         std::fs::write(source.join("desktop.ini"), "x").unwrap();
         assert_eq!(measure(&source).0, 2);
         let out = dir.join("out.zip");
@@ -175,8 +175,8 @@ mod tests {
             at += 46 + n;
         }
         names.sort();
-        assert_eq!(names, ["Tài liệu/a.txt", "Tài liệu/con/b.jpg"]);
-        assert!(pack(&source.join("con/empty"), &out, |_, _| {}).is_err());
+        assert_eq!(names, ["Tài liệu/a.txt", "Tài liệu/trong/b.jpg"]);
+        assert!(pack(&source.join("trong/rong"), &out, |_, _| {}).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

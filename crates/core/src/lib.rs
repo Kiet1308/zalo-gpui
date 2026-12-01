@@ -14,6 +14,7 @@ pub mod store;
 pub mod sync;
 pub mod vault;
 pub mod video;
+pub mod zip;
 pub mod zproto;
 
 pub use engine::{Cmd, Engine, Event};

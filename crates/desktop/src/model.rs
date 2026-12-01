@@ -190,6 +190,7 @@ pub enum Kept {
     File(PathBuf),
     /// A video to be sent as a file.
     Plain(PathBuf),
+    Folder(PathBuf),
     /// A recording and its length in milliseconds.
     Voice(PathBuf, u32),
     Text {

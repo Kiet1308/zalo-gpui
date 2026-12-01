@@ -16,8 +16,9 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
-    FontWeight, KeyDownEvent, MouseButton, ObjectFit, PathPromptOptions, Pixels, Point, SharedString, StyleRefinement,
-    Subscription, Task, Window, anchored, deferred, div, img, prelude::*, px,
+    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point,
+    ScrollHandle, SharedString, StyleRefinement, Subscription, Task, Window, anchored, deferred, div, img, prelude::*,
+    px,
 };
 use gpui_base::input::{
     IndentInline, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp, Paste, Textarea,
@@ -51,6 +52,9 @@ struct Viewer {
     photos: Vec<(String, u32, u32)>,
     at: usize,
     zoom: bool,
+    scroll: ScrollHandle,
+    /// Where the mouse went down on the photo, how far it was moved then, and whether it has been dragged.
+    grab: Option<(Point<Pixels>, Point<Pixels>, bool)>,
     /// Keeps the keyboard away from the composer underneath.
     focus: FocusHandle,
 }
@@ -104,6 +108,8 @@ enum Attach {
         name: Entity<InputState>,
         _sub: Subscription,
     },
+    /// How many files and bytes, once counted.
+    Folder(PathBuf, Option<(usize, u64)>),
     /// A recording and its length in milliseconds.
     Voice(PathBuf, u32),
     /// A pasted picture being converted.
@@ -112,6 +118,9 @@ enum Attach {
 
 impl Attach {
     fn file(path: PathBuf) -> Option<Self> {
+        if path.is_dir() {
+            return Some(Attach::Folder(path, None));
+        }
         let size = std::fs::metadata(&path).ok().filter(|m| m.is_file())?.len();
         Some(match is_video(&path) {
             true => Attach::Video { path, size, plain: false },
@@ -190,6 +199,8 @@ pub struct Chat {
     recording: Option<Recording>,
     members: Vec<Contact>,
     side: Option<Side>,
+    /// The choice between files and a folder is open.
+    pick_menu: bool,
     media: Option<(Entity<MediaPanel>, [Subscription; 2])>,
     video: Option<(Entity<VideoView>, Subscription)>,
     /// On screen, and the one the shared field writes for.
@@ -283,7 +294,7 @@ impl Chat {
         let group = (thread.kind == Kind::Group).then(|| cx.new(|_| GroupPanel::new(model.clone(), thread.id)));
         let kept = model.read(cx).drafts.get(&thread).map(|d| d.files.clone()).unwrap_or_default();
         let files = kept.into_iter().filter_map(|k| match k {
-            Kept::File(path) => Attach::file(path),
+            Kept::File(path) | Kept::Folder(path) => Attach::file(path),
             Kept::Plain(path) => Attach::file(path).map(|f| match f {
                 Attach::Video { path, size, .. } => Attach::Video { path, size, plain: true },
                 f => f,
@@ -315,6 +326,7 @@ impl Chat {
             recording: None,
             members: vec![],
             side: None,
+            pick_menu: false,
             media: None,
             video: None,
             live: false,
@@ -332,6 +344,7 @@ impl Chat {
     pub fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.live = true;
         self.shown_head = self.head(cx);
+        self.count_folders(cx);
         let draft = self.model.read(cx).drafts.get(&self.thread).map(|d| d.text.clone()).unwrap_or_default();
         self.input.update(cx, |i, cx| {
             let end = draft.len();
@@ -440,6 +453,7 @@ impl Chat {
             || self.reacts.take().is_some()
             || self.forward.take().is_some()
             || self.menu.take().is_some()
+            || std::mem::take(&mut self.pick_menu)
             || self.finder.take().is_some()
             || !std::mem::take(&mut self.suggest).is_empty()
             || self.panel.take().is_some()
@@ -486,7 +500,8 @@ impl Chat {
     fn view(&mut self, photos: Vec<(String, u32, u32)>, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        self.viewer = Some(Viewer { photos, at, zoom: false, focus });
+        let scroll = ScrollHandle::new();
+        self.viewer = Some(Viewer { photos, at, zoom: false, scroll, grab: None, focus });
         cx.notify();
     }
 
@@ -896,6 +911,7 @@ impl Chat {
                         Err(e) => return self.complain(format!("Không tạo được tệp {name}: {e}"), cx),
                     }
                 }
+                Attach::Folder(path, _) => self.cmd(Cmd::SendFolder(self.thread, path.clone()), cx),
                 Attach::Voice(path, ms) => self.cmd(Cmd::SendVoice(self.thread, path.clone(), *ms), cx),
                 Attach::Busy(_) => {}
             }
@@ -948,6 +964,7 @@ impl Chat {
             Attach::File(p, _) | Attach::Video { path: p, plain: false, .. } => Some(Kept::File(p.clone())),
             Attach::Video { path, .. } => Some(Kept::Plain(path.clone())),
             Attach::Text { text, name, .. } => Some(Kept::Text { name: name.read(cx).value(), text: text.clone() }),
+            Attach::Folder(path, _) => Some(Kept::Folder(path.clone())),
             Attach::Voice(path, ms) => Some(Kept::Voice(path.clone(), *ms)),
             Attach::Busy(_) => None,
         });
@@ -997,22 +1014,101 @@ impl Chat {
         let before = self.files.len();
         self.files.extend(paths.iter().cloned().filter_map(Attach::file));
         if self.files.len() - before < paths.len() {
-            self.complain("Chỉ gửi được tệp, không gửi được thư mục".into(), cx);
+            self.complain("Có tệp không đọc được nên không thêm".into(), cx);
         }
+        self.count_folders(cx);
         self.keep(cx);
         cx.notify();
     }
 
-    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let rx =
-            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                this.update_in(cx, |this, window, cx| {
-                    this.add_files(&paths, cx);
-                    this.focus(window, cx);
+    /// Finds out how much is in attached folders. Large ones take a while.
+    fn count_folders(&mut self, cx: &mut Context<Self>) {
+        for f in &self.files {
+            let Attach::Folder(path, None) = f else { continue };
+            let path = path.clone();
+            let dir = path.clone();
+            let counted = cx.background_spawn(async move { zalo_core::zip::measure(&dir) });
+            cx.spawn(async move |this, cx| {
+                let found = counted.await;
+                this.update(cx, |this, cx| {
+                    for f in &mut this.files {
+                        if let Attach::Folder(p, count) = f
+                            && *p == path
+                        {
+                            *count = Some(found);
+                        }
+                    }
+                    cx.notify();
                 })
                 .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Files or a folder: Windows has no dialog for both.
+    fn pick_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.pick_menu {
+            return None;
+        }
+        let c = colors(cx);
+        let entry = |id: &'static str, name: &'static str, label: &'static str, folders: bool| {
+            div()
+                .id(id)
+                .px_2()
+                .py(px(6.))
+                .rounded_md()
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(c.hover))
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_files(folders, window, cx)))
+                .child(icon(name, 16., c.muted))
+                .child(label)
+        };
+        let menu = div()
+            .occlude()
+            .w(px(200.))
+            .p_1()
+            .rounded_lg()
+            .bg(c.panel)
+            .border_1()
+            .border_color(c.border)
+            .shadow_lg()
+            .text_size(pt(13.))
+            .text_color(c.text)
+            .child(entry("pick-files", "file", "Chọn tệp, ảnh, video", false))
+            .child(entry("pick-folder", "folder", "Chọn thư mục", true))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.pick_menu = false;
+                cx.notify();
+            }));
+        let place = div().absolute().bottom(px(40.)).left_0().child(appear("pick-menu", menu));
+        Some(deferred(place).with_priority(1).into_any_element())
+    }
+
+    fn pick_files(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.pick_menu = false;
+        let options = PathPromptOptions { files: !folders, directories: folders, multiple: true, prompt: None };
+        let rx = cx.prompt_for_paths(options);
+        let (model, thread) = (self.model.clone(), self.thread);
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                let here = this.update_in(cx, |this, window, cx| {
+                    if this.live {
+                        this.add_files(&paths, cx);
+                        this.focus(window, cx);
+                    }
+                    this.live
+                });
+                // Another conversation was opened meanwhile.
+                if !here.unwrap_or(false) {
+                    cx.update(|_, cx| {
+                        model.update(cx, |m, cx| paths.into_iter().for_each(|p| m.keep_file(thread, Kept::File(p), cx)))
+                    })
+                    .ok();
+                }
             }
         })
         .detach();
@@ -1383,7 +1479,15 @@ impl Chat {
                         toggle(Panel::Stickers),
                     ))
                     .child(self.button("emoji", "smile", panel == Some(Panel::Emoji), cx, toggle(Panel::Emoji)))
-                    .child(self.button("attach", "clip", false, cx, |this, _, window, cx| this.pick_files(window, cx)))
+                    .child(
+                        div()
+                            .relative()
+                            .child(self.button("attach", "clip", self.pick_menu, cx, |this, _, _, cx| {
+                                this.pick_menu = !this.pick_menu;
+                                cx.notify();
+                            }))
+                            .children(self.pick_menu(cx)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1470,6 +1574,23 @@ impl Chat {
                             .into_any_element()
                     }
                 },
+                Attach::Folder(path, count) => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let about = match count {
+                        Some((n, size)) => format!("{n} tệp · {}", text::size(*size)),
+                        None => "Đang đếm…".into(),
+                    };
+                    card()
+                        .child(icon("folder", 24., c.accent))
+                        .child(
+                            div()
+                                .max_w(px(180.))
+                                .child(div().truncate().child(name))
+                                .child(div().text_color(c.muted).child(about)),
+                        )
+                        .child(remove)
+                        .into_any_element()
+                }
                 Attach::Voice(_, ms) => card()
                     .child(icon("mic", 24., c.accent))
                     .child(format!("Tin thoại {}", text::minutes(Duration::from_millis(*ms as u64))))
@@ -1704,7 +1825,9 @@ impl Chat {
 
     fn viewer(&self, v: &Viewer, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
-        let view = window.viewport_size();
+        // The title bar stays usable.
+        let full = window.viewport_size();
+        let view = gpui::size(full.width, full.height - BAR);
         let (url, w, h) = &v.photos[v.at];
         // Sizes in logical pixels; a photo is never drawn larger than it is, unless zoomed.
         let (room_w, room_h) = (view.width.as_f32() * 0.94, view.height.as_f32() * 0.94);
@@ -1712,7 +1835,8 @@ impl Chat {
         let (w, h) = (*w as f32 / s, *h as f32 / s);
         let known = w > 0. && h > 0.;
         let fit = if known { (room_w / w).min(room_h / h).min(1.) } else { 1. };
-        let scale = if v.zoom { (fit * 2.).max(1.) } else { fit };
+        let near = (fit * 2.).max(1.);
+        let scale = if v.zoom { near } else { fit };
         let (dw, dh) = if known { (w * scale, h * scale) } else { (room_w.min(room_h), room_w.min(room_h)) };
         // The smaller one stands in while the zoomed one loads.
         // Enough to read small print, without a 12 megapixel photo taking 50 MB.
@@ -1749,6 +1873,20 @@ impl Chat {
                 }
                 _ => {}
             }))
+            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
+                let Some(v) = &mut this.viewer else { return };
+                if e.pressed_button != Some(MouseButton::Left) || !v.zoom {
+                    return;
+                }
+                if let Some((from, offset, dragged)) = &mut v.grab {
+                    let by = e.position - *from;
+                    *dragged |= by.x.abs() + by.y.abs() > px(4.);
+                    if *dragged {
+                        v.scroll.set_offset(*offset + by);
+                        cx.notify();
+                    }
+                }
+            }))
             .occlude()
             .w(view.width)
             .h(view.height)
@@ -1764,13 +1902,35 @@ impl Chat {
                         .max_w(view.width)
                         .max_h(view.height)
                         .overflow_scroll()
+                        .track_scroll(&v.scroll)
                         .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, e: &MouseDownEvent, _, _| {
+                                if let Some(v) = &mut this.viewer {
+                                    v.grab = Some((e.position, v.scroll.offset(), false));
+                                }
+                            }),
+                        )
+                        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                             cx.stop_propagation();
-                            if let Some(v) = &mut this.viewer {
-                                v.zoom = !v.zoom;
-                                cx.notify();
+                            let Some(v) = &mut this.viewer else { return };
+                            if v.grab.take().is_some_and(|g| g.2) {
+                                return;
                             }
+                            v.zoom = !v.zoom;
+                            // What was clicked comes to the middle.
+                            let part = |at: Pixels, room: Pixels, shown: f32| {
+                                ((at - (room - px(shown)) / 2.) / px(shown)).clamp(0., 1.)
+                            };
+                            let at = e.position();
+                            let (x, y) = (part(at.x, view.width, dw), part(at.y - BAR, view.height, dh));
+                            let k = near / fit;
+                            let to = |part: f32, shown: f32, room: Pixels| {
+                                -(px(shown * k * part) - room / 2.).clamp(px(0.), (px(shown * k) - room).max(px(0.)))
+                            };
+                            v.scroll.set_offset(gpui::point(to(x, dw, view.width), to(y, dh, view.height)));
+                            cx.notify();
                         }))
                         .child(if known {
                             img(i).w(px(dw)).h(px(dh)).flex_none()
@@ -1812,7 +1972,7 @@ impl Chat {
                             .on_click(cx.listener(|this, _, window, cx| this.close_viewer(window, cx))),
                     ),
             );
-        let origin = Point::default();
+        let origin = gpui::point(px(0.), BAR);
         deferred(anchored().position(origin).child(appear("viewer-in", overlay))).with_priority(2).into_any_element()
     }
 }

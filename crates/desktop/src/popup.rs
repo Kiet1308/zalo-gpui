@@ -269,7 +269,7 @@ impl Gfx {
             t.SetDpi(dpi, dpi);
             t.BeginDraw();
             t.Clear(Some(&D2D1_COLOR_F::default()));
-            let shade = self.brush(0, if dark { 0.045 } else { 0.016 })?;
+            let shade = self.brush(0, if dark { 0.04 } else { 0.011 })?;
             for i in 0..12 {
                 let grow = 12. - i as f32;
                 t.FillRoundedRectangle(&round(-grow, 3., 14. + grow), &shade);
@@ -689,6 +689,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shows some for a few seconds: `cargo test -p zalo-desktop shows -- --ignored`.
+    #[test]
+    #[ignore]
+    fn shows() {
+        let _events = tray::start();
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        for (i, (title, text)) in [
+            ("Nguyễn An", "Mai mình họp lúc 9 giờ nhé"),
+            ("Nhóm gia đình", "Mẹ: Cuối tuần về ăn cơm nha con 😘 nhớ mua thêm trái cây và sữa cho bà"),
+            ("Trần Bình", "[Hình ảnh]"),
+            ("Nhóm gia đình", "Ba: Ok 👍"),
+            ("Lê Châu", "Gửi bạn tài liệu"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = if i == 3 { 1 } else { i as u64 };
+            let thread = Some(Thread { kind: zalo_core::Kind::User, id });
+            show(Note { thread, title: title.into(), text: text.into(), face: None });
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(9));
+        tray::remove_icon();
+    }
 
     /// Writes pictures to look at: `cargo test -p zalo-desktop popup -- --ignored`.
     #[test]
