@@ -308,7 +308,7 @@ impl Shell {
                     )
                     .child(
                         div().text_size(pt(11.5)).text_color(c.muted).text_center().child(
-                            "Ứng dụng không chính thức. Đăng nhập ở đây sẽ ngắt phiên Zalo Web đang mở, và Zalo có thể khoá tài khoản dùng ứng dụng bên thứ ba.",
+                            "Ứng dụng không chính thức. Đăng nhập ở đây sẽ thoát Zalo ở máy tính khác, và Zalo có thể khoá tài khoản dùng ứng dụng bên thứ ba.",
                         ),
                     ),
             )
@@ -444,7 +444,7 @@ impl Shell {
             Net::Online => return None,
             Net::Offline => ("Chế độ ngoại tuyến: chỉ xem dữ liệu trên máy", None),
             Net::Connecting => ("Đang kết nối…", Some("Thử lại ngay")),
-            Net::Replaced => ("Tài khoản đang mở ở một phiên Zalo Web khác.", Some("Dùng ở đây")),
+            Net::Replaced => ("Tài khoản đang mở ở máy tính khác.", Some("Dùng ở đây")),
         };
         Some(
             div()

@@ -138,7 +138,7 @@ pub enum Net {
     Online,
     /// Started to read local data only.
     Offline,
-    /// Another Zalo Web session took over; stays off until the user asks.
+    /// A session on another computer took over; stays off until the user asks.
     Replaced,
 }
 
@@ -685,7 +685,7 @@ async fn sockets(cx: &Shared) {
             _ => 1006,
         };
         crate::log::write(format!("socket closed: {code}"));
-        if matches!(code, socket::DUPLICATE | socket::KICKED) {
+        if code == socket::KICKED {
             // Retrying at once would fight the other session forever.
             let _ = cx.store.set("replaced", "1");
             return cx.paused().await;

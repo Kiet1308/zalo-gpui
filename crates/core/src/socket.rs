@@ -14,7 +14,8 @@ use tokio_tungstenite::{
 
 type Stream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
-pub const DUPLICATE: u16 = 3000;
+/// The command that announces another session. As a close code, 3000 means that we are not signed in.
+const MAX_CONNECTION: u16 = 3000;
 pub const KICKED: u16 = 3003;
 
 pub struct Writer(SplitSink<Stream, Ws>);
@@ -114,8 +115,8 @@ fn decode(buf: &[u8], key: &mut Option<String>) -> Option<Frame> {
         *key = Some(v["key"].as_str()?.to_owned());
         return Some(Frame::Ready);
     }
-    if cmd == DUPLICATE {
-        return Some(Frame::Closed(DUPLICATE));
+    if cmd == MAX_CONNECTION {
+        return Some(Frame::Closed(KICKED));
     }
     if let (Some(data), true) = (v["data"].as_str(), v["encrypt"].is_number()) {
         let plain = crypto::decode_event(int_of(&v["encrypt"]).max(0) as u64, data, key.as_deref()).ok()?;
@@ -142,7 +143,7 @@ mod tests {
             Some(Frame::Data { cmd: 501, sub: 0, data, .. }) => assert_eq!(data["msgs"][0], 1),
             _ => panic!(),
         }
-        assert!(matches!(decode(&encode(3000, 0, &json!({})), &mut key), Some(Frame::Closed(DUPLICATE))));
+        assert!(matches!(decode(&encode(3000, 0, &json!({})), &mut key), Some(Frame::Closed(KICKED))));
         for junk in [&b""[..], b"\x01\x01", b"\x01\x01\x00\x01", b"\x01\xf5\x01\x00not json"] {
             assert!(decode(junk, &mut key).is_none());
         }

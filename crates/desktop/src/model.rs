@@ -571,8 +571,11 @@ impl Model {
         self.aside.iter().filter(|r| !r.conv.hidden)
     }
 
-    /// Unread messages that count.
+    /// Unread messages that count. None when signed out.
     pub fn unread(&self) -> u32 {
+        if !matches!(self.login, Login::In) {
+            return 0;
+        }
         self.rows.iter().filter(|r| !r.conv.muted).map(|r| r.conv.unread).sum()
     }
 
