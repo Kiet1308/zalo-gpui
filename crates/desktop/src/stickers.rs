@@ -5,23 +5,27 @@ use crate::{
     model::{Changed, Model},
     text,
     theme::{colors, icon, pt},
+    tip::tip,
 };
 use gpui::{
-    AnyElement, Context, Entity, EventEmitter, FontWeight, ObjectFit, Pixels, ScrollStrategy, SharedString,
-    Subscription, Task, UniformListScrollHandle, Window, div, img, prelude::*, px, uniform_list,
+    AnyElement, App, Context, Entity, EventEmitter, FontWeight, ObjectFit, Pixels, ScrollStrategy, SharedString,
+    Subscription, Task, UniformListScrollHandle, Window, canvas, div, img, prelude::*, px, uniform_list,
 };
 use gpui_base::{
     Scrollbar,
     input::{Input, InputEvent, InputState},
 };
-use std::time::Duration;
+use std::{cell::Cell, rc::Rc, time::Duration};
 use zalo_core::{Cmd, Sticker};
 
 /// Pack 0 holds what was used last.
 pub const RECENT: u64 = 0;
 const CELL: f32 = 84.;
 const RAIL: f32 = 56.;
-pub const HEIGHT: Pixels = px(320.);
+/// As high as it needs, unless the window is small.
+pub fn height(window: &Window) -> Pixels {
+    (window.viewport_size().height * 0.45).min(px(320.))
+}
 
 /// A sticker to send.
 pub struct Pick(pub Sticker);
@@ -35,6 +39,8 @@ pub struct StickerPanel {
     rail: UniformListScrollHandle,
     grid: UniformListScrollHandle,
     wait: Option<Task<()>>,
+    /// Room for the grid when it was last drawn.
+    room: Rc<Cell<Pixels>>,
     _subs: [Subscription; 2],
 }
 
@@ -66,7 +72,17 @@ impl StickerPanel {
         ];
         model.read(cx).send(Cmd::Packs);
         let (rail, grid) = (UniformListScrollHandle::new(), UniformListScrollHandle::new());
-        Self { model, query, pack: RECENT, hovered: None, rail, grid, wait: None, _subs: subs }
+        Self {
+            model,
+            query,
+            pack: RECENT,
+            hovered: None,
+            rail,
+            grid,
+            wait: None,
+            room: Rc::new(Cell::new(px(CELL * 6.))),
+            _subs: subs,
+        }
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -159,6 +175,7 @@ impl StickerPanel {
                     .cursor_pointer()
                     .when(on, |d| d.bg(c.selected))
                     .when(!on, |d| d.hover(|s| s.bg(c.hover)))
+                    .tooltip(tip(title.clone()))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.query.update(cx, |q, cx| q.set_value("", window, cx));
                         this.open(id, cx);
@@ -174,7 +191,7 @@ impl StickerPanel {
 }
 
 impl Render for StickerPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
         let searching = self.searching(cx);
         let m = self.model.read(cx);
@@ -198,10 +215,16 @@ impl Render for StickerPanel {
         };
         let count = shown.map_or(0, Vec::len);
         let packs = self.packs(cx);
-        // Room for the grid: the panel is as wide as the conversation.
-        let side = (window.viewport_size().width * 0.36).clamp(px(264.), px(364.));
-        let room = (window.viewport_size().width - side - px(RAIL + 70.)).as_f32();
-        let columns = ((room / CELL) as usize).clamp(2, 12);
+        let columns = ((self.room.get() / px(CELL)) as usize).clamp(1, 16);
+        let (room, me) = (self.room.clone(), cx.entity_id());
+        let measure = canvas(
+            move |b, _, cx| {
+                if room.replace(b.size.width) != b.size.width {
+                    App::notify(cx, me);
+                }
+            },
+            |_, _, _, _| {},
+        );
         let recent = !searching;
         let rail = packs.len() + recent as usize;
         div()
@@ -291,6 +314,7 @@ impl Render for StickerPanel {
                                     .flex_1()
                                     .min_h_0()
                                     .relative()
+                                    .child(measure.absolute().size_full())
                                     .child(
                                         uniform_list(
                                             "stickers",

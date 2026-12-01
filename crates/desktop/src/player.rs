@@ -258,6 +258,15 @@ impl VideoView {
         cx.notify();
     }
 
+    /// Leaves full screen; false when it was not on.
+    pub fn leave_full(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let on = self.fullscreen;
+        if on {
+            self.full(window, cx);
+        }
+        on
+    }
+
     /// Takes the picture off the screen, before this view goes away.
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(mut p) = self.player.take() {

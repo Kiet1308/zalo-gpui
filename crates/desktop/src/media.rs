@@ -2,7 +2,7 @@
 
 use crate::{
     images,
-    model::Model,
+    model::{Changed, Model},
     player::Film,
     text,
     theme::{colors, icon, pt},
@@ -42,6 +42,12 @@ impl EventEmitter<Film> for MediaPanel {}
 impl MediaPanel {
     pub fn new(model: Entity<Model>, thread: Thread, cx: &mut Context<Self>) -> Self {
         let scroll = UniformListScrollHandle::new();
+        cx.subscribe(&model, |_, _, e: &Changed, cx| {
+            if matches!(e, Changed::Transfers) {
+                cx.notify();
+            }
+        })
+        .detach();
         let mut this = Self { model, thread, tab: Media::Photos, lists: Default::default(), scroll };
         this.more(cx);
         this
@@ -136,7 +142,13 @@ impl MediaPanel {
         let Some(m) = items.get(ix) else { return div().into_any_element() };
         let day = text::day_label(m.ts);
         let (name, title, sub) = match &m.body {
-            Body::File { name, size, .. } => ("file", name.clone(), format!("{} · {day}", text::size(*size))),
+            Body::File { name, size, url } => {
+                let about = match self.model.read(cx).transfers.get(url) {
+                    Some(t) => t.describe().to_string(),
+                    None => format!("{} · {day}", text::size(*size)),
+                };
+                ("file", name.clone(), about)
+            }
             Body::Link { title, url, .. } => ("link", if title.is_empty() { url } else { title }.clone(), day),
             Body::Text { text } => {
                 let first = text::links(text).into_iter().next().map(|r| text[r].to_owned());

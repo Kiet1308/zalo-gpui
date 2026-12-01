@@ -30,6 +30,8 @@ pub struct Colors {
     pub mine_accent: Hsla,
     pub theirs: Hsla,
     pub danger: Hsla,
+    /// Behind what a search found.
+    pub found: Hsla,
     pub shade: Hsla,
 }
 
@@ -58,6 +60,7 @@ impl Colors {
                 on_accent: c(0x0b1420),
                 mine: c(0x1f4468),
                 mine_muted: c(0xb4c6da),
+                found: c(0x7a5c00),
                 mine_accent: c(0x8fc4ff),
                 theirs: c(0x262c35),
                 danger: c(0xef6a6a),
@@ -78,6 +81,7 @@ impl Colors {
                 on_accent: c(0xffffff),
                 mine: c(0xd9eaff),
                 mine_muted: c(0x51607a),
+                found: c(0xffe08a),
                 mine_accent: c(0x1b62bd),
                 theirs: c(0xffffff),
                 danger: c(0xd14343),

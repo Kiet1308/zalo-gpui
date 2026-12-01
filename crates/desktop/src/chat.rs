@@ -448,8 +448,11 @@ impl Chat {
 
     /// Closes the topmost thing that is open. Returns false when there was nothing to close.
     pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.video.is_some() {
-            self.close_video(window, cx);
+        if let Some((video, _)) = &self.video {
+            // Full screen is left first.
+            if !video.update(cx, |v, cx| v.leave_full(window, cx)) {
+                self.close_video(window, cx);
+            }
             return true;
         }
         if self.viewer.take().is_some() {
@@ -464,18 +467,31 @@ impl Chat {
             || self.forward.take().is_some()
             || self.menu.take().is_some()
             || std::mem::take(&mut self.pick_menu)
-            || self.finder.take().is_some()
+            || self.close_find(cx)
             || !std::mem::take(&mut self.suggest).is_empty()
             || self.panel.take().is_some()
             || self.recording.take().is_some()
             || self.reply.take().is_some()
-            || self.side.take().is_some();
+            || self.close_side();
+        // A reply called off must not come back with the draft.
+        if closed {
+            self.want_reply = 0;
+            self.keep(cx);
+        }
         cx.notify();
         closed
     }
 
+    fn close_side(&mut self) -> bool {
+        // Made anew the next time, with what has come since.
+        self.media = None;
+        self.side.take().is_some()
+    }
+
     fn toggle_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
-        self.side = (self.side != Some(side)).then_some(side);
+        let open = self.side != Some(side);
+        self.close_side();
+        self.side = open.then_some(side);
         if self.side == Some(Side::Media) && self.media.is_none() {
             let (model, t) = (self.model.clone(), self.thread);
             let panel = cx.new(|cx| MediaPanel::new(model, t, cx));
@@ -548,6 +564,7 @@ impl Chat {
         let Some(f) = &mut self.finder else { return };
         f.ids.clear();
         let query = f.query.read(cx).value().trim().to_owned();
+        self.timeline.update(cx, |t, cx| t.set_needle(&query, cx));
         f.wait = (!query.is_empty()).then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(200)).await;
@@ -563,6 +580,11 @@ impl Chat {
             f.at = (f.at as isize + by).rem_euclid(f.ids.len() as isize) as usize;
             self.show_found(cx);
         }
+    }
+
+    fn close_find(&mut self, cx: &mut Context<Self>) -> bool {
+        self.timeline.update(cx, |t, cx| t.set_needle("", cx));
+        self.finder.take().is_some()
     }
 
     fn show_found(&self, cx: &mut Context<Self>) {
@@ -596,7 +618,7 @@ impl Chat {
             .child(self.button("find-older", "up", false, cx, |this, _, _, cx| this.next_found(1, cx)))
             .child(self.button("find-newer", "below", false, cx, |this, _, _, cx| this.next_found(-1, cx)))
             .child(self.button("find-close", "close", false, cx, |this, _, window, cx| {
-                this.finder = None;
+                this.close_find(cx);
                 this.focus(window, cx);
                 cx.notify();
             }))
@@ -1273,7 +1295,9 @@ impl Chat {
                     }),
             )
             .child(self.button("find", "search", self.finder.is_some(), cx, |this, _, window, cx| {
-                if this.finder.take().is_none() {
+                if this.finder.is_some() {
+                    this.close_find(cx);
+                } else {
                     this.open_find(window, cx);
                 }
                 cx.notify();
@@ -1290,14 +1314,17 @@ impl Chat {
             .into_any_element()
     }
 
-    fn menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn menu(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (at, id, cli) = self.menu?;
+        let selected = gpui_base::TextSelection::selected_text(window, cx).trim().to_owned();
         let m = self.timeline.read(cx).message(id, cli)?.clone();
         let c = colors(cx);
         let mine = m.from == self.me(cx);
         let failed = m.status == Status::Failed;
         let alive = !matches!(m.body, Body::Recalled);
         let copy = match &m.body {
+            // What was chosen is what is meant.
+            _ if !selected.is_empty() => Some(selected),
             Body::Text { text } => Some(text.clone()),
             Body::Link { url, .. } => Some(url.clone()),
             Body::Photo { caption, .. } if !caption.is_empty() => Some(caption.clone()),
@@ -1467,6 +1494,8 @@ impl Chat {
                         )
                         .child(self.button("cancel-reply", "close", false, cx, |this, _, _, cx| {
                             this.reply = None;
+                            this.want_reply = 0;
+                            this.keep(cx);
                             cx.notify();
                         })),
                 )
@@ -1480,7 +1509,7 @@ impl Chat {
             .when(!self.suggest.is_empty(), |d| d.child(self.mention_panel(cx)))
             .when(panel == Some(Panel::Emoji), |d| d.child(self.emoji_panel(cx)))
             .children(self.stickers.as_ref().filter(|_| panel == Some(Panel::Stickers)).map(|s| {
-                let style = StyleRefinement::default().w_full().h(stickers::HEIGHT);
+                let style = StyleRefinement::default().w_full().h(stickers::height(window));
                 s.0.clone().cached(style)
             }))
             .child(match &self.recording {
@@ -1891,7 +1920,12 @@ impl Chat {
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _, window, cx| this.close_viewer(window, cx)))
+            // Space and Enter zoom; their release is a click on whatever has the keyboard.
+            .on_click(cx.listener(|this, e: &ClickEvent, window, cx| {
+                if !matches!(e, ClickEvent::Keyboard(_)) {
+                    this.close_viewer(window, cx);
+                }
+            }))
             .map(|d| match pic {
                 Some(i) => d.child(
                     div()
@@ -1984,7 +2018,7 @@ impl Render for Chat {
             let cover = div().w(view.width).h(view.height - bar).child(v.0.clone());
             deferred(anchored().position(gpui::point(px(0.), bar)).child(cover)).with_priority(2)
         });
-        let menu = self.menu(cx);
+        let menu = self.menu(window, cx);
         let reacts = self.reacts_panel(cx);
         let whole = StyleRefinement::default().size_full();
         let side = match self.side {

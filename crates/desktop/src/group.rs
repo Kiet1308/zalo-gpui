@@ -212,7 +212,7 @@ impl GroupPanel {
         let c = colors(cx);
         let me = self.me(cx);
         let m = self.members.get(i)?.clone();
-        let (t, id) = (direct(&m), m.id);
+        let (who, id) = (m.clone(), m.id);
         let role = match id {
             _ if id == self.owner => "Trưởng nhóm",
             _ if self.deputies.contains(&id) => "Phó nhóm",
@@ -232,7 +232,7 @@ impl GroupPanel {
                 .hover(|s| s.bg(c.hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if id != this.me(cx) {
-                        this.model.update(cx, |m, cx| m.select(t, cx));
+                        this.model.update(cx, |m, cx| m.write_to(&who, cx));
                     }
                 }))
                 .when(can, |d| {

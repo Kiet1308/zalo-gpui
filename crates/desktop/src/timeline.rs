@@ -194,6 +194,8 @@ pub struct Timeline {
     below: u32,
     /// Row under the mouse, the only one that gets its action buttons built.
     hovered: Option<u64>,
+    /// What is being searched for here, without case and marks.
+    needle: String,
     /// Message to point out after a jump.
     focus: Option<(u64, Task<()>)>,
     /// Members by id, for avatars next to group messages.
@@ -244,6 +246,7 @@ impl Timeline {
             glide: Glide::default(),
             detached: false,
             hovered: None,
+            needle: String::new(),
             focus: None,
             faces: HashMap::new(),
             names: HashMap::new(),
@@ -409,8 +412,11 @@ impl Timeline {
                 let clear = cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(2)).await;
                     this.update(cx, |this, cx| {
-                        this.focus = None;
-                        cx.notify();
+                        // While searching it shows which one is meant.
+                        if this.needle.is_empty() {
+                            this.focus = None;
+                            cx.notify();
+                        }
                     })
                     .ok();
                 });
@@ -533,6 +539,15 @@ impl Timeline {
         }
     }
 
+    /// Marks this in the messages; nothing for an empty text.
+    pub fn set_needle(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.needle = text::fold(text.trim());
+        if self.needle.is_empty() {
+            self.focus = None;
+        }
+        cx.notify();
+    }
+
     /// Finds the first unread message, and starts there when there is a lot to read. With more unread than loaded,
     /// it goes on when older ones arrive.
     fn mark_unread(&mut self, start: bool, cx: &App) {
@@ -559,7 +574,8 @@ impl Timeline {
         }
         self.unread_at = Some(self.items[at].m.id);
         if many {
-            self.list.scroll_to(ListOffset { item_ix: at, offset_in_item: px(0.) });
+            // Not right at the top, where the date lies over it.
+            self.list.scroll_to(ListOffset { item_ix: at.saturating_sub(1), offset_in_item: px(0.) });
         }
     }
 
@@ -765,7 +781,7 @@ impl Timeline {
                     d.child(line.child(body).children(footer))
                 } else if matches!(self.items[ix].m.body, Body::Text { .. }) && self.items[ix].pieces.is_empty() {
                     // Short text keeps its time on the same line; long text wraps it below.
-                    let text = rich_text(ix, &self.items[ix], &tone).flex_grow(1.).min_w_0().max_w_full();
+                    let text = rich_text(ix, &self.items[ix], &tone, &self.needle).flex_grow(1.).min_w_0().max_w_full();
                     match footer {
                         Some(f) => {
                             let line = div().flex().flex_wrap().items_end().justify_end().gap_x_3();
@@ -865,7 +881,9 @@ impl Timeline {
                             .child(badge),
                         None => bubble.max_w(px(540.)),
                     };
-                    if mine { d.children(actions).child(column) } else { d.child(column).children(actions) }
+                    // Their place is kept, so nothing is wrapped anew under the mouse.
+                    let actions = div().w(px(60.)).flex_none().children(actions);
+                    if mine { d.child(actions).child(column) } else { d.child(column).child(actions) }
                 })
         };
         if header.is_none() && divider.is_none() && !last {
@@ -878,7 +896,7 @@ impl Timeline {
         let it = &self.items[ix];
         match &it.m.body {
             Body::Text { .. } if !it.pieces.is_empty() => self.with_code(ix, c, cx),
-            Body::Text { .. } => rich_text(ix, it, c).into_any_element(),
+            Body::Text { .. } => rich_text(ix, it, c, &self.needle).into_any_element(),
             Body::Photo { .. } if !it.album.is_empty() => self.album(ix, c, window, cx),
             Body::Photo { url, thumb, w, h, .. } => {
                 let full = if url.is_empty() { thumb.clone() } else { url.clone() };
@@ -891,7 +909,7 @@ impl Timeline {
                     .flex_col()
                     .gap_1()
                     .child(pic)
-                    .when(!it.text.is_empty(), |d| d.child(rich_text(ix, it, c)))
+                    .when(!it.text.is_empty(), |d| d.child(rich_text(ix, it, c, &self.needle)))
                     .into_any_element()
             }
             Body::Video { url, thumb, w, h, .. } => {
@@ -1175,7 +1193,7 @@ impl Timeline {
             // Ids of rows and their parts must not meet.
             let id = ix * 256 + k.min(255);
             match p {
-                Piece::Text(text, links) => linked(("piece", id), text, links, c).into_any_element(),
+                Piece::Text(text, links) => linked(("piece", id), text, links, c, &self.needle).into_any_element(),
                 Piece::Code { text, label, marks } => {
                     let marks: Vec<_> =
                         marks.iter().map(|(r, part)| (r.clone(), preview::color(*part, dark))).collect();
@@ -1326,25 +1344,39 @@ pub fn open_link(url: &str, cx: &mut App) {
     }
 }
 
-fn rich_text(ix: usize, it: &Item, c: &Colors) -> gpui::Div {
-    linked(("sel", ix), &it.text, &it.links, c)
+fn rich_text(ix: usize, it: &Item, c: &Colors, needle: &str) -> gpui::Div {
+    linked(("sel", ix), &it.text, &it.links, c, needle)
 }
 
 /// Text that can be selected, with links that can be clicked.
-fn linked(id: (&'static str, usize), text: &SharedString, links: &[Range<usize>], c: &Colors) -> gpui::Div {
+fn linked(
+    id: (&'static str, usize),
+    text: &SharedString,
+    links: &[Range<usize>],
+    c: &Colors,
+    needle: &str,
+) -> gpui::Div {
     let base = div().text_size(pt(14.)).line_height(relative(1.4));
-    if links.is_empty() {
-        return base.child(SelectableText::new(id, text.clone()));
-    }
-    let style = HighlightStyle {
+    let link = HighlightStyle {
         color: Some(c.accent),
         underline: Some(UnderlineStyle { thickness: px(1.), color: Some(c.accent), wavy: false }),
         ..Default::default()
     };
+    let found = HighlightStyle { background_color: Some(c.found), ..Default::default() };
+    let mut marks: Vec<_> = links.iter().map(|r| (r.clone(), link)).collect();
+    // A link that contains it stays a link.
+    let hit = text::find_folded(text, needle).filter(|h| links.iter().all(|l| l.end <= h.start || l.start >= h.end));
+    if let Some(hit) = hit {
+        let at = marks.partition_point(|m| m.0.start < hit.start);
+        marks.insert(at, (hit, found));
+    }
+    let shown = SelectableText::new(id, text.clone()).highlights(marks);
+    if links.is_empty() {
+        return base.child(shown);
+    }
     let (whole, ranges) = (text.clone(), links.to_vec());
     let click = move |i: usize, _: &mut Window, cx: &mut App| open_link(&whole[ranges[i].clone()], cx);
     // The selectable text is what shows; the one on top only takes the clicks on links.
-    let shown = SelectableText::new(id, text.clone()).highlights(links.iter().map(|r| (r.clone(), style)));
     let taps = InteractiveText::new(("text", id.1), StyledText::new(text.clone())).on_click(links.to_vec(), click);
     base.relative().child(shown).child(div().absolute().inset_0().text_color(gpui::transparent_black()).child(taps))
 }

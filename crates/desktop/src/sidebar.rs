@@ -95,14 +95,14 @@ impl Sidebar {
     pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Tìm kiếm"));
         let subs = [
-            cx.subscribe(&model, |this, _, e: &Changed, cx| {
-                if matches!(e, Changed::Lists | Changed::App) {
-                    this.rebuild(cx);
-                }
+            cx.subscribe(&model, |this, _, e: &Changed, cx| match e {
+                Changed::Lists | Changed::App => this.rebuild(cx),
+                Changed::Select(t) => this.reveal(*t, cx),
+                _ => {}
             }),
-            cx.subscribe(&search, |this, _, e: &InputEvent, cx| match e {
+            cx.subscribe_in(&search, window, |this, _, e: &InputEvent, window, cx| match e {
                 InputEvent::Change => this.query_changed(cx),
-                InputEvent::PressEnter { .. } => this.open_row(this.pick, cx),
+                InputEvent::PressEnter { .. } => this.open_row(this.pick, window, cx),
                 _ => {}
             }),
         ];
@@ -164,12 +164,36 @@ impl Sidebar {
         }
     }
 
-    fn open_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn open_row(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((thread, hit)) = self.thread_at(ix, cx) {
             self.model.update(cx, |m, cx| match hit {
                 0 => m.select(thread, cx),
                 id => m.select_at(thread, id, cx),
             });
+            // The PIN need not stay there for everybody to read.
+            if self.model.read(cx).row(thread).is_some_and(|r| r.conv.hidden) {
+                self.clear_search(window, cx);
+            }
+        }
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.query_changed(cx);
+        if let Some(t) = self.model.read(cx).open {
+            self.reveal(t, cx);
+        }
+    }
+
+    /// Brings a conversation into view in the list of all.
+    fn reveal(&mut self, t: Thread, cx: &mut Context<Self>) {
+        if !self.query.is_empty() {
+            return;
+        }
+        if let Some(ix) = (0..self.items.len()).find(|ix| self.thread_at(*ix, cx).is_some_and(|f| f.0 == t)) {
+            self.glide.stop();
+            self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+            cx.notify();
         }
     }
 
@@ -326,7 +350,7 @@ impl Sidebar {
             .when(open, |d| d.bg(c.selected))
             .when(!open, |d| d.hover(|s| s.bg(c.hover)))
             .when(!open && !self.query.is_empty() && ix == self.pick, |d| d.bg(c.hover))
-            .on_click(cx.listener(move |this, _, _, cx| this.open_row(ix, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_row(ix, window, cx)))
             .when(matches!(item, Item::Conv(_) | Item::Aside(_) | Item::Friend(_) | Item::Group(_)), |d| {
                 d.on_mouse_down(
                     MouseButton::Right,
@@ -407,8 +431,7 @@ impl Sidebar {
         closed |= std::mem::take(&mut self.show_settings);
         closed |= std::mem::take(&mut self.confirm_exit);
         if !closed && !self.search.read(cx).value().is_empty() {
-            self.search.update(cx, |s, cx| s.set_value("", window, cx));
-            self.query_changed(cx);
+            self.clear_search(window, cx);
             closed = true;
         }
         cx.notify();
@@ -588,7 +611,7 @@ impl Sidebar {
                     .flex_1()
                     .min_w_0()
                     .child(div().truncate().text_size(pt(14.)).child(r.who.name))
-                    .child(div().truncate().text_size(pt(12.5)).text_color(c.muted).child(sub)),
+                    .child(div().line_clamp(2).text_size(pt(12.)).text_color(c.muted).child(sub)),
             )
             .when(!r.sent, |d| d.child(tool("accept", "check", c.accent, Some(true))))
             .child(match r.sent {
@@ -637,7 +660,7 @@ impl Sidebar {
                 }))
                 .child(label)
         });
-        div().px_3().pb_2().flex().gap_1().children(chips).into_any_element()
+        div().px_3().pb_2().flex().flex_wrap().gap_1().children(chips).into_any_element()
     }
 
     /// Progress of a running history sync, above the list.
@@ -734,7 +757,7 @@ impl Sidebar {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child("Thu phóng (Ctrl + và −)")
+                    .child("Thu phóng")
                     .child(div().flex().items_center().gap_1().children(zooms)),
             )
             .child(div().flex().flex_col().gap_1().child("Cỡ chữ").child(div().flex().gap_1().children(sizes)))
@@ -888,6 +911,7 @@ impl Sidebar {
 /// A setting that is on or off.
 fn switch(id: &'static str, label: &'static str, on: bool, c: &Colors) -> gpui::Stateful<gpui::Div> {
     let knob = div()
+        .flex_none()
         .w(px(34.))
         .h(px(20.))
         .p(px(2.))
@@ -896,7 +920,15 @@ fn switch(id: &'static str, label: &'static str, on: bool, c: &Colors) -> gpui::
         .when(on, |d| d.justify_end().bg(c.accent))
         .when(!on, |d| d.bg(c.border))
         .child(div().size(px(16.)).rounded_full().bg(gpui::white()));
-    div().id(id).flex().items_center().justify_between().cursor_pointer().child(label).child(knob)
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_between()
+        .cursor_pointer()
+        .gap_2()
+        .child(div().flex_1().min_w_0().child(label))
+        .child(knob)
 }
 
 struct View {
@@ -945,6 +977,7 @@ impl Render for Sidebar {
             (false, Tab::People) => "Danh bạ trống",
         };
         let confirm = self.confirm_exit;
+        let prefs = window.viewport_size().height * 0.7;
         let settings = self.show_settings.then(|| self.settings(cx));
         let chips = (!searching).then(|| self.chips(cx));
         let strip = self.sync_strip(cx);
@@ -1022,45 +1055,63 @@ impl Render for Sidebar {
                                             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
                                             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
                                             .child(Input::new(&self.search)),
-                                    ),
+                                    )
+                                    .when(!self.search.read(cx).value().is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .id("clear-search")
+                                                .p(px(2.))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(c.hover))
+                                                .tooltip(tip("Xoá ô tìm kiếm (Esc)"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.clear_search(window, cx);
+                                                    this.search.update(cx, |s, cx| s.focus(window, cx));
+                                                }))
+                                                .child(icon("close", 14., c.muted)),
+                                        )
+                                    }),
                             )
                             .child(self.top_button("add-friend", "person-add", Dialog::AddFriend, cx))
                             .child(self.top_button("new-group", "group-add", Dialog::NewGroup, cx)),
                     )
                     .children(strip)
-                    .children(settings)
-                    .when(confirm, |d| {
-                        d.child(
-                            div()
-                                .mx_3()
-                                .mb_2()
-                                .p_3()
-                                .rounded_lg()
-                                .bg(c.bg)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .text_size(pt(12.5))
-                                .child("Đăng xuất sẽ xoá toàn bộ tin nhắn đã lưu trên máy này.")
-                                .child(
-                                    div()
-                                        .id("exit-yes")
-                                        .py(px(6.))
-                                        .rounded_md()
-                                        .bg(c.danger)
-                                        .text_color(gpui::white())
-                                        .flex()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.confirm_exit = false;
-                                            this.model.read(cx).send(Cmd::Logout);
-                                            cx.notify();
-                                        }))
-                                        .child("Đăng xuất"),
-                                ),
-                        )
-                    })
+                    .child(div().id("prefs").flex_none().max_h(prefs).overflow_y_scroll().children(settings).when(
+                        confirm,
+                        |d| {
+                            d.child(
+                                div()
+                                    .mx_3()
+                                    .mb_2()
+                                    .p_3()
+                                    .rounded_lg()
+                                    .bg(c.bg)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .text_size(pt(12.5))
+                                    .child("Đăng xuất sẽ xoá toàn bộ tin nhắn đã lưu trên máy này.")
+                                    .child(
+                                        div()
+                                            .id("exit-yes")
+                                            .py(px(6.))
+                                            .rounded_md()
+                                            .bg(c.danger)
+                                            .text_color(gpui::white())
+                                            .flex()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.confirm_exit = false;
+                                                this.model.read(cx).send(Cmd::Logout);
+                                                cx.notify();
+                                            }))
+                                            .child("Đăng xuất"),
+                                    ),
+                            )
+                        },
+                    ))
                     .children(chips)
                     .when(self.items.is_empty(), |d| {
                         d.child(

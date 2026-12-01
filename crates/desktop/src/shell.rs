@@ -97,7 +97,12 @@ impl Shell {
                 }
                 Changed::FocusSearch => {
                     let search = this.sidebar.read(cx).search.clone();
-                    search.update(cx, |s, cx| s.focus(window, cx));
+                    search.update(cx, |s, cx| {
+                        s.focus(window, cx);
+                        // What is typed next is a new search.
+                        let end = s.value().len();
+                        s.set_selected_range(0..end, cx);
+                    });
                 }
                 Changed::Alert => alert(window, cx),
                 Changed::Zoom(by) => this.zoom(*by, window, cx),
@@ -527,7 +532,7 @@ impl Render for Shell {
         let base = if signed_in {
             // The sidebar and the timeline are cached, so typing repaints neither. The chat around the timeline
             // must not be: a cached view that redraws forces every cached view inside it to redraw as well.
-            let list = (window.viewport_size().width * 0.36).clamp(px(264.), px(364.));
+            let list = (window.viewport_size().width * 0.36).clamp(px(300.), px(364.));
             let side = self.sidebar.clone().cached(StyleRefinement::default().size_full());
             let body = match &self.chat {
                 Some(chat) => chat.clone().into_any_element(),
