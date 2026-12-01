@@ -963,8 +963,12 @@ impl Ctx {
                     self.hole.set(self.queue_at(true) == 0);
                     if let Some(w) = self.writer.lock().await.as_mut() {
                         for group in [false, true] {
-                            if w.request_recent(group as u32, group, self.queue_at(group), true).await.is_err() {
-                                return 1006;
+                            // What came since the last action read, and the newest whatever that says.
+                            for (i, last) in [self.queue_at(group), 0].into_iter().enumerate() {
+                                let id = group as u32 * 2 + i as u32;
+                                if (i == 1 || last != 0) && w.request_recent(id, group, last, true).await.is_err() {
+                                    return 1006;
+                                }
                             }
                         }
                     }
@@ -1058,7 +1062,7 @@ impl Ctx {
         let cx = self.clone();
         let h = spawn_local(async move {
             if let Some(w) = cx.writer.lock().await.as_mut() {
-                let _ = w.request_recent(2 + cx.queue_pages.get(), group, last, false).await;
+                let _ = w.request_recent(8 + cx.queue_pages.get(), group, last, false).await;
             }
         });
         self.session.borrow_mut().push(h.abort_handle());
