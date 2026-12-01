@@ -250,10 +250,6 @@ impl Sidebar {
     }
 
     fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // With Ctrl it zooms.
-        if e.modifiers.control {
-            return;
-        }
         let Some(start) = self.glide.push(e) else { return };
         cx.stop_propagation();
         if start {

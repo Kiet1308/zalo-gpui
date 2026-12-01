@@ -12,9 +12,9 @@ use crate::{
     theme::{Colors, appear, colors, icon, pt},
 };
 use gpui::{
-    AnyElement, AnyView, ClipboardItem, Context, Entity, Focusable, FontWeight, ObjectFit, Pixels, ScrollDelta,
-    ScrollEvent, SharedString, StyleRefinement, Subscription, Window, WindowControlArea, anchored, deferred, div, img,
-    point, prelude::*, px, relative,
+    AnyElement, AnyView, App, ClipboardItem, Context, DispatchPhase, Entity, Focusable, FontWeight, ObjectFit, Pixels,
+    ScrollDelta, ScrollEvent, SharedString, StyleRefinement, Subscription, Window, WindowControlArea, anchored, canvas,
+    deferred, div, img, point, prelude::*, px, relative,
 };
 use gpui_base::{
     TextSelection, TextSelectionLayer,
@@ -142,16 +142,20 @@ impl Shell {
     }
 
     fn zoom(&mut self, by: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let percent = cx.global::<settings::Settings>().zoom_step(by);
+        let s = cx.global::<settings::Settings>();
+        let (now, percent) = (s.zoom(), s.zoom_step(by));
+        // Five sixths of the smallest window, which the platform keeps to as well.
+        let room = window.viewport_size().map(|p| p * (now as f32 / percent as f32));
+        if percent > now && (room.width < px(600.) || room.height < px(400.)) {
+            self.model.update(cx, |m, cx| m.notify_user("Mở rộng cửa sổ để phóng to thêm", cx));
+            return;
+        }
         settings::set_zoom(percent, window, cx);
         self.model.update(cx, |m, cx| m.notify_user(format!("Thu phóng {percent}%"), cx));
     }
 
     /// Ctrl and the wheel, as in a browser.
     fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !e.modifiers.control {
-            return;
-        }
         let up = match e.delta {
             ScrollDelta::Lines(l) => l.y,
             ScrollDelta::Pixels(p) => p.y.as_f32() / 60.,
@@ -162,7 +166,6 @@ impl Shell {
             self.turned = 0.;
             self.zoom(by, window, cx);
         }
-        cx.stop_propagation();
     }
 
     fn open_dialog(&mut self, which: Dialog, window: &mut Window, cx: &mut Context<Self>) {
@@ -511,6 +514,15 @@ impl Render for Shell {
         let m = self.model.read(cx);
         let signed_in = matches!(m.login, Login::In);
         let notice = m.notice.clone();
+        // Before any list can scroll.
+        let me = cx.entity();
+        let wheel = move |e: &ScrollEvent, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
+            if phase.capture() && e.modifiers.control {
+                me.update(cx, |this, cx| this.wheel(e, window, cx));
+                cx.stop_propagation();
+            }
+        };
+        let zoom = canvas(|_, _, _| {}, move |_, _, window, _| window.on_mouse_event(wheel)).absolute();
         let base = div()
             .size_full()
             .relative()
@@ -519,7 +531,6 @@ impl Render for Shell {
             .bg(c.bg)
             .text_color(c.text)
             .text_size(pt(14.))
-            .on_scroll(cx.listener(Self::wheel))
             // Ctrl+C reaches this when no input has anything selected.
             .on_action(|_: &Copy, window, cx| {
                 let text = TextSelection::selected_text(window, cx).trim().to_owned();
@@ -528,6 +539,7 @@ impl Render for Shell {
                 }
             })
             .child(TextSelectionLayer)
+            .child(zoom)
             .child(bar);
         let base = if signed_in {
             // The sidebar and the timeline are cached, so typing repaints neither. The chat around the timeline

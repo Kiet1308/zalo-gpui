@@ -218,19 +218,16 @@ impl WindowsWindowInner {
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
         let min_size = self.state.min_size?;
-        let scale_factor = self.state.scale_factor.get();
+        // zalo-gpui: zoomed in, five sixths of it have to do, so that zooming makes few windows larger.
+        let scale_factor = self.state.scale_factor.get() * (1. / crate::zoom()).max(5. / 6.);
         let boarder_offset = &self.state.border_offset;
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
-            // zalo-gpui: zoomed in, the smallest window must still fit on the screen.
-            let (wide, high) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            minmax_info.ptMinTrackSize.x = (min_size.width.scale(scale_factor).as_f32() as i32
-                + boarder_offset.width_offset.get())
-            .min(wide * 9 / 10);
-            minmax_info.ptMinTrackSize.y = (min_size.height.scale(scale_factor).as_f32() as i32
-                + boarder_offset.height_offset.get())
-            .min(high * 8 / 10);
+            minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
+                + boarder_offset.width_offset.get();
+            minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
+                + boarder_offset.height_offset.get();
         }
         Some(0)
     }

@@ -460,6 +460,7 @@ impl Chat {
             cx.notify();
             return true;
         }
+        let replying = self.reply.is_some();
         let members = self.side == Some(Side::Members);
         let inner = members && self.group.as_ref().is_some_and(|g| g.update(cx, |g, cx| g.dismiss(cx)));
         let closed = inner
@@ -474,7 +475,7 @@ impl Chat {
             || self.reply.take().is_some()
             || self.close_side();
         // A reply called off must not come back with the draft.
-        if closed {
+        if replying && self.reply.is_none() {
             self.want_reply = 0;
             self.keep(cx);
         }
@@ -1322,6 +1323,7 @@ impl Chat {
         let mine = m.from == self.me(cx);
         let failed = m.status == Status::Failed;
         let alive = !matches!(m.body, Body::Recalled);
+        let label = if selected.is_empty() { "Sao chép" } else { "Sao chép đoạn đã chọn" };
         let copy = match &m.body {
             // What was chosen is what is meant.
             _ if !selected.is_empty() => Some(selected),
@@ -1361,7 +1363,7 @@ impl Chat {
             }));
         }
         if let Some(text) = copy {
-            entries.push(self.entry("copy", "Sao chép", cx, move |_, _, cx| {
+            entries.push(self.entry("copy", label, cx, move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             }));
         }
