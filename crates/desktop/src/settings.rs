@@ -98,7 +98,7 @@ pub fn apply_theme(window: &Window, cx: &mut App) {
 }
 
 #[cfg(windows)]
-fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+pub fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     match HasWindowHandle::window_handle(window).ok()?.as_raw() {
         RawWindowHandle::Win32(h) => Some(h.hwnd.get() as _),

@@ -16,6 +16,8 @@ mod model;
 mod picker;
 mod pin;
 #[cfg(windows)]
+mod player;
+#[cfg(windows)]
 mod popup;
 mod settings;
 mod shell;

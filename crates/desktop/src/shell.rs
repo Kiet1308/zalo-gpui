@@ -85,7 +85,7 @@ impl Shell {
                     let chat = this.chat.clone();
                     let searching = this.sidebar.read(cx).search.focus_handle(cx).is_focused(window);
                     let done = searching && this.sidebar.update(cx, |s, cx| s.dismiss(window, cx));
-                    let done = done || chat.as_ref().is_some_and(|c| c.update(cx, |c, cx| c.dismiss(cx)));
+                    let done = done || chat.as_ref().is_some_and(|c| c.update(cx, |c, cx| c.dismiss(window, cx)));
                     if !done && !searching {
                         this.sidebar.update(cx, |s, cx| s.dismiss(window, cx));
                     }

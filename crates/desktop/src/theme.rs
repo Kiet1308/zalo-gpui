@@ -163,6 +163,7 @@ icons! {
     "eye-off" => r#"<path d="M4 4l16 16"/><path d="M9.500 6.400A9 9 0 0 1 12 6c5.500 0 9 6 9 6a16 16 0 0 1-2.500 3.200M6 8a16 16 0 0 0-3 4s3.500 6 9 6a9 9 0 0 0 3.500-.700"/>"#,
     "sound" => r#"<path d="M4 10v4h3l5 4V6l-5 4z"/><path d="M16 9a4 4 0 0 1 0 6M18.500 6.500a8 8 0 0 1 0 11"/>"#,
     "no-sound" => r#"<path d="M4 10v4h3l5 4V6l-5 4z"/><path d="m16 10 5 5M21 10l-5 5"/>"#,
+    "expand" => r#"<path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/>"#,
     "film" => r#"<rect x="3" y="6" width="12" height="12" rx="2"/><path d="m15 10.500 5-3v9l-5-3z"/>"#,
     "gallery" => r#"<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.500"/><path d="m5 17 4.500-4 3 2.500L16 11l4 4.500"/>"#,
     "folder" => r#"<path d="M3.500 6h6l2 2.500h9V19h-17z"/>"#,

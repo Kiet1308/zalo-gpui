@@ -5,6 +5,7 @@ use crate::{
     glide::Glide,
     images,
     model::{ChatEvent, Model},
+    player::Film,
     sidebar::avatar,
     text,
     theme::{Colors, colors, icon, pt},
@@ -46,6 +47,8 @@ pub enum Ask {
     },
     Sync,
     View(String),
+    /// A video to play.
+    Watch(Film),
     /// Who reacted to a message.
     Reacts {
         at: Point<Pixels>,
@@ -842,6 +845,13 @@ impl Timeline {
                     .into_any_element()
             }
             Body::Video { url, thumb, w, h, .. } => {
+                let film = Film {
+                    url: url.clone(),
+                    thumb: thumb.clone(),
+                    name: format!("{}, {}", it.m.from_name, text::day_label(it.m.ts)),
+                    w: *w,
+                    h: *h,
+                };
                 let (w, h) = fit(*w, *h, PHOTO);
                 let percent = self.model.read(cx).transfers.get(url).map(|t| format!("{:.0}%", t.fraction() * 100.));
                 let disc =
@@ -855,7 +865,7 @@ impl Timeline {
                 picture(("video", ix), thumb, w, h, c, window, cx)
                     .child(play)
                     .children(self.bar(url, c, cx))
-                    .on_click(self.download(url, format!("zalo-{}.mp4", it.m.id), true))
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Watch(film.clone()))))
                     .into_any_element()
             }
             Body::Sticker { id, .. } => {

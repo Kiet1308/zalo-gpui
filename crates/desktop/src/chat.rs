@@ -6,7 +6,9 @@ use crate::{
     media::{MediaPanel, Show},
     model::{Changed, ChatEvent, Draft, Kept, Model},
     picker::{Done, Picker, Purpose},
+    player::{Closed, Film, VideoView},
     settings::{self, Settings},
+    shell::BAR,
     sidebar::avatar,
     text,
     theme::{appear, colors, icon, pt},
@@ -188,7 +190,8 @@ pub struct Chat {
     recording: Option<Recording>,
     members: Vec<Contact>,
     side: Option<Side>,
-    media: Option<(Entity<MediaPanel>, Subscription)>,
+    media: Option<(Entity<MediaPanel>, [Subscription; 2])>,
+    video: Option<(Entity<VideoView>, Subscription)>,
     /// On screen, and the one the shared field writes for.
     live: bool,
     shown_head: Head,
@@ -232,6 +235,7 @@ impl Chat {
                         });
                         this.view(photos, at, window, cx);
                     }
+                    Ask::Watch(film) => this.watch(film.clone(), window, cx),
                     Ask::Sync => this.model.update(cx, |m, cx| m.start_sync(cx)),
                     Ask::Reply { id, cli } => {
                         this.reply = this.timeline.read(cx).message(*id, *cli).cloned();
@@ -312,6 +316,7 @@ impl Chat {
             members: vec![],
             side: None,
             media: None,
+            video: None,
             live: false,
             shown_head: Default::default(),
             typing: None,
@@ -419,7 +424,11 @@ impl Chat {
     }
 
     /// Closes the topmost thing that is open. Returns false when there was nothing to close.
-    pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
+    pub fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.video.is_some() {
+            self.close_video(window, cx);
+            return true;
+        }
         if self.viewer.take().is_some() {
             images::trim(cx);
             cx.notify();
@@ -449,8 +458,28 @@ impl Chat {
             let sub = cx.subscribe_in(&panel, window, |this, _, Show(photos, at), window, cx| {
                 this.view(photos.clone(), *at, window, cx);
             });
-            self.media = Some((panel, sub));
+            let films = cx.subscribe_in(&panel, window, |this, _, film: &Film, window, cx| {
+                this.watch(film.clone(), window, cx);
+            });
+            self.media = Some((panel, [sub, films]));
         }
+        cx.notify();
+    }
+
+    fn watch(&mut self, film: Film, window: &mut Window, cx: &mut Context<Self>) {
+        cx.global::<AudioHandle>().0.clone().update(cx, |a, cx| a.stop(cx));
+        let model = self.model.clone();
+        let view = cx.new(|cx| VideoView::new(model, film, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, _: &Closed, window, cx| this.close_video(window, cx));
+        self.video = Some((view, sub));
+        cx.notify();
+    }
+
+    fn close_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((view, _)) = self.video.take() {
+            view.update(cx, |v, _| v.close(window));
+        }
+        self.focus(window, cx);
         cx.notify();
     }
 
@@ -1659,7 +1688,7 @@ impl Chat {
     }
 
     fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.dismiss(cx);
+        self.dismiss(window, cx);
         self.focus(window, cx);
     }
 
@@ -1792,6 +1821,12 @@ impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
         let viewer = self.viewer.as_ref().map(|v| self.viewer(v, window, cx));
+        let video = self.video.as_ref().map(|v| {
+            let view = window.viewport_size();
+            let bar = if window.is_fullscreen() { px(0.) } else { BAR };
+            let cover = div().w(view.width).h(view.height - bar).child(v.0.clone());
+            deferred(anchored().position(gpui::point(px(0.), bar)).child(cover)).with_priority(2)
+        });
         let menu = self.menu(cx);
         let reacts = self.reacts_panel(cx);
         let whole = StyleRefinement::default().size_full();
@@ -1863,6 +1898,7 @@ impl Render for Chat {
             .children(menu)
             .children(reacts)
             .children(viewer)
+            .children(video)
             .children(forward)
     }
 }

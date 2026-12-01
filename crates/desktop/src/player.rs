@@ -11,12 +11,7 @@ use gpui::{
     Bounds, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
     ObjectFit, Pixels, Task, Window, canvas, div, img, prelude::*, px, relative,
 };
-use std::{
-    cell::Cell,
-    path::PathBuf,
-    rc::Rc,
-    time::{Duration, Instant},
-};
+use std::{cell::Cell, path::PathBuf, rc::Rc, time::Duration};
 use zalo_core::Cmd;
 
 /// The video was closed.
@@ -186,13 +181,11 @@ impl VideoView {
 
     fn event(&mut self, e: sys::Event, window: &mut Window, cx: &mut Context<Self>) {
         match e {
-            sys::Event::Size(w, h) => {
-                self.size = (w, h);
-                if let (Some(p), Some(hwnd)) = (&mut self.player, settings::hwnd(window))
-                    && !p.attach(hwnd)
-                {
-                    return self.broken(window, cx);
-                }
+            sys::Event::Known => {
+                let hwnd = settings::hwnd(window);
+                let (Some(p), Some(hwnd)) = (&mut self.player, hwnd) else { return };
+                let Some(size) = p.size().filter(|_| p.attach(hwnd)) else { return self.broken(window, cx) };
+                self.size = size;
             }
             sys::Event::Shown => {
                 self.stage = Stage::Running;
@@ -316,8 +309,7 @@ impl Render for VideoView {
         };
         // Room for the picture, and the picture in the middle of it.
         let bar = if self.fullscreen { px(0.) } else { crate::shell::BAR };
-        let (room_w, room_h) =
-            (view.width.as_f32() - 24., (view.height - bar).as_f32() - TOP - BOTTOM);
+        let (room_w, room_h) = (view.width.as_f32() - 24., (view.height - bar).as_f32() - TOP - BOTTOM);
         let (w, h) = (self.size.0.max(1) as f32, self.size.1.max(1) as f32);
         let k = (room_w / w).min(room_h / h);
         let (pw, ph) = ((w * k).max(1.), (h * k).max(1.));
@@ -542,8 +534,8 @@ mod sys {
     };
 
     pub enum Event {
-        /// What is known about the video is known.
-        Size(u32, u32),
+        /// Size and length are there.
+        Known,
         Shown,
         Playing,
         Paused,
@@ -553,11 +545,21 @@ mod sys {
     }
 
     #[implement(IMFMediaEngineNotify)]
-    struct Listener(async_channel::Sender<u32>);
+    struct Listener(async_channel::Sender<Event>);
 
     impl IMFMediaEngineNotify_Impl for Listener_Impl {
         fn EventNotify(&self, event: u32, _: usize, _: u32) -> Result<()> {
-            let _ = self.0.try_send(event);
+            let said = match MF_MEDIA_ENGINE_EVENT(event as i32) {
+                MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => Event::Known,
+                MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => Event::Shown,
+                MF_MEDIA_ENGINE_EVENT_PLAYING => Event::Playing,
+                MF_MEDIA_ENGINE_EVENT_PAUSE => Event::Paused,
+                MF_MEDIA_ENGINE_EVENT_WAITING => Event::Waiting,
+                MF_MEDIA_ENGINE_EVENT_ENDED => Event::Ended,
+                MF_MEDIA_ENGINE_EVENT_ERROR => Event::Failed,
+                _ => return Ok(()),
+            };
+            let _ = self.0.try_send(said);
             Ok(())
         }
     }
@@ -575,7 +577,6 @@ mod sys {
         _manager: IMFDXGIDeviceManager,
         screen: Option<Screen>,
         at: RECT,
-        last: Instant,
     }
 
     // SAFETY: the media engine, Direct3D (with its lock on) and DirectComposition may be used from any thread.
@@ -607,9 +608,8 @@ mod sys {
         }
 
         fn start(source: &str, events: async_channel::Sender<Event>) -> Result<Self> {
-            let (tx, rx) = async_channel::unbounded();
             // SAFETY: plain object creation; everything handed over is counted.
-            let this = unsafe {
+            unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
                 let d3d = device(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
@@ -622,7 +622,7 @@ mod sys {
                 let mut how = None;
                 MFCreateAttributes(&mut how, 3)?;
                 let how = how.ok_or_else(windows::core::Error::empty)?;
-                let listener: IMFMediaEngineNotify = Listener(tx).into();
+                let listener: IMFMediaEngineNotify = Listener(events).into();
                 how.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &listener)?;
                 how.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
                 how.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
@@ -632,36 +632,8 @@ mod sys {
                 engine.EnableWindowlessSwapchainMode(true)?;
                 engine.SetAutoPlay(false)?;
                 engine.SetSource(&BSTR::from(source))?;
-                let last = Instant::now();
-                Self { engine, d3d, _manager: manager, screen: None, at: RECT::default(), last }
-            };
-            // Says what the numbers mean, for as long as the engine lives.
-            let engine = this.engine.clone();
-            let spawned = std::thread::Builder::new().name("video".into()).stack_size(128 << 10).spawn(move || {
-                while let Ok(e) = rx.recv_blocking() {
-                    let e = MF_MEDIA_ENGINE_EVENT(e as i32);
-                    let said = match e {
-                        MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA => {
-                            let (mut w, mut h) = (0, 0);
-                            // SAFETY: writes to local variables.
-                            let _ = unsafe { engine.GetNativeVideoSize(Some(&mut w), Some(&mut h)) };
-                            if w == 0 || h == 0 { Event::Failed } else { Event::Size(w, h) }
-                        }
-                        MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY => Event::Shown,
-                        MF_MEDIA_ENGINE_EVENT_PLAYING => Event::Playing,
-                        MF_MEDIA_ENGINE_EVENT_PAUSE => Event::Paused,
-                        MF_MEDIA_ENGINE_EVENT_WAITING => Event::Waiting,
-                        MF_MEDIA_ENGINE_EVENT_ENDED => Event::Ended,
-                        MF_MEDIA_ENGINE_EVENT_ERROR => Event::Failed,
-                        _ => continue,
-                    };
-                    if events.send_blocking(said).is_err() {
-                        break;
-                    }
-                }
-            });
-            spawned.map_err(|_| windows::core::Error::empty())?;
-            Ok(this)
+                Ok(Self { engine, d3d, _manager: manager, screen: None, at: RECT::default() })
+            }
         }
 
         /// Puts the picture on a layer of the window, above everything else in it.
@@ -695,7 +667,6 @@ mod sys {
                 return;
             }
             self.at = at;
-            self.last = Instant::now();
             let inner = RECT { left: 0, top: 0, right: at.right - at.left, bottom: at.bottom - at.top };
             // SAFETY: the rectangles outlive the calls.
             unsafe {
@@ -704,6 +675,13 @@ mod sys {
                 let _ = s.visual.SetOffsetY2(at.top as f32);
                 let _ = s.device.Commit();
             }
+        }
+
+        pub fn size(&self) -> Option<(u32, u32)> {
+            let (mut w, mut h) = (0, 0);
+            // SAFETY: writes to local variables.
+            unsafe { self.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h)) }.ok()?;
+            (w > 0 && h > 0).then_some((w, h))
         }
 
         pub fn play(&self, on: bool) {
@@ -755,6 +733,7 @@ mod sys {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::time::Instant;
 
         /// `ZALO_VIDEO=<file or address> cargo test -p zalo-desktop player -- --ignored --nocapture`
         #[test]
@@ -769,7 +748,7 @@ mod sys {
             let mut shown = false;
             while start.elapsed() < Duration::from_secs(12) {
                 match rx.try_recv() {
-                    Ok(Event::Size(w, h)) => println!("{w}x{h} after {:?}", start.elapsed()),
+                    Ok(Event::Known) => println!("{:?} after {:?}", p.size(), start.elapsed()),
                     Ok(Event::Shown) => {
                         println!("first picture after {:?}", start.elapsed());
                         shown = true;

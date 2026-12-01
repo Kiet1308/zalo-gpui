@@ -88,6 +88,12 @@ pub enum Cmd {
         open: bool,
     },
     CancelDownload(String),
+    /// A file on this computer with what a message links to.
+    LocalCopy {
+        url: String,
+        name: String,
+        done: async_channel::Sender<Option<PathBuf>>,
+    },
     /// What was sent in a conversation, before a point in time.
     Media(Thread, Media, Option<(i64, u64)>),
     /// Searches one conversation.
@@ -457,6 +463,11 @@ fn media_allowed(url: &url::Url) -> bool {
         && url.host_str().is_some_and(|h| {
             is_zalo_host(h) || cdn.iter().any(|d| h.strip_suffix(d).is_some_and(|p| p.is_empty() || p.ends_with('.')))
         })
+}
+
+/// Whether a video may be played from this address.
+pub fn playable_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| media_allowed(&u))
 }
 
 /// What a photo will be once it is here.
@@ -1640,6 +1651,12 @@ impl Ctx {
                 self.downloads.borrow_mut().remove(&url);
                 Ok(())
             }
+            Cmd::LocalCopy { url, name, done } => {
+                let path = self.local_copy(&url, &name).await;
+                let _ = done.try_send(path.as_ref().ok().cloned());
+                self.emit(Event::Stopped(url));
+                path.map(drop)
+            }
             Cmd::Media(thread, what, before) => {
                 let msgs = self.store.media(thread, what, before, 60)?;
                 let end = msgs.len() < 60;
@@ -2027,7 +2044,8 @@ impl Ctx {
         let source = url::Url::parse(&as_jpeg(url)).ok().filter(media_allowed);
         let source = source.ok_or_else(|| Error::Other("Tệp nằm ngoài máy chủ Zalo".into()))?;
         let dir = std::env::temp_dir().join("zalo-gpui").join(format!("fw-{}", self.next_cli()));
-        download::save(&self.media, source, &dir, name, |_, _| {}).await
+        let progress = |done, total| self.emit(Event::Transfer { url: url.to_owned(), done, total });
+        download::save(&self.media, source, &dir, name, progress).await
     }
 
     async fn send_videos(&self, t: Thread, files: Vec<PathBuf>) -> Result<()> {

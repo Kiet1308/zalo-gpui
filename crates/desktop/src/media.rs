@@ -3,6 +3,7 @@
 use crate::{
     images,
     model::Model,
+    player::Film,
     text,
     theme::{colors, icon, pt},
 };
@@ -36,6 +37,7 @@ pub struct MediaPanel {
 }
 
 impl EventEmitter<Show> for MediaPanel {}
+impl EventEmitter<Film> for MediaPanel {}
 
 impl MediaPanel {
     pub fn new(model: Entity<Model>, thread: Thread, cx: &mut Context<Self>) -> Self {
@@ -90,7 +92,11 @@ impl MediaPanel {
         let c = colors(cx);
         let (src, video) = match &m.body {
             Body::Photo { url, thumb, .. } => (if thumb.is_empty() { url } else { thumb }.clone(), None),
-            Body::Video { url, thumb, .. } => (thumb.clone(), Some(url.clone())),
+            Body::Video { url, thumb, w, h, .. } => {
+                let name = format!("{}, {}", m.from_name, text::day_label(m.ts));
+                let film = Film { url: url.clone(), thumb: thumb.clone(), name, w: *w, h: *h };
+                (thumb.clone(), Some(film))
+            }
             _ => return div().into_any_element(),
         };
         let pic = images::get(&src, CELL, window, cx);
@@ -106,10 +112,7 @@ impl MediaPanel {
             .bg(c.border)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| match &video {
-                Some(url) => {
-                    let name = format!("zalo-{id}.mp4");
-                    this.model.update(cx, |m, cx| m.open_file(url, &name, true, cx));
-                }
+                Some(film) => cx.emit(film.clone()),
                 None => this.show(id, cx),
             }))
             .when_some(pic, |d, i| d.child(img(i).size_full().object_fit(ObjectFit::Cover)))
