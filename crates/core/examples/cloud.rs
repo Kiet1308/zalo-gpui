@@ -1,6 +1,6 @@
 //! Tries sending for real, only ever to one's own "Cloud của tôi". Prints outcomes and times, never content.
-//! `cargo run --release --example cloud -- <data dir> [video]...` while the app is closed. Given videos, it only
-//! sends those.
+//! `cargo run --release --example cloud -- <data dir> [video or folder]...` while the app is closed. Given those, it
+//! only sends them.
 
 use std::{
     collections::HashMap,
@@ -179,10 +179,16 @@ fn main() {
         let mut last = vec![];
         for v in &videos {
             let size = std::fs::metadata(v).unwrap().len() / 1000;
-            last = r.send(&format!("video, {size} kB"), 1, 180, Cmd::SendVideos(cloud, vec![v.clone()]));
+            let cmd = match v.is_dir() {
+                true => Cmd::SendFolder(cloud, v.clone()),
+                false => Cmd::SendVideos(cloud, vec![v.clone()]),
+            };
+            last = r.send(&format!("{}, {size} kB", if v.is_dir() { "folder" } else { "video" }), 1, 180, cmd);
             println!("    echo: {}", last.first().map_or("none".into(), |id| r.echo(*id)));
         }
-        if let Some(Body::Video { url, .. }) = last.first().and_then(|id| r.bodies.get(id)).cloned() {
+        if let Some(Body::Video { url, .. } | Body::File { url, .. }) =
+            last.first().and_then(|id| r.bodies.get(id)).cloned()
+        {
             r.engine.send(Cmd::Download { url: url.clone(), name: "zalo-gpui-thu.mp4".into(), open: false });
             r.until(Duration::from_secs(60), |r| r.saved.contains_key(&url) || !r.notices.is_empty());
             let size = r.saved.get(&url).map(|p| std::fs::metadata(p).unwrap().len() / 1000);
