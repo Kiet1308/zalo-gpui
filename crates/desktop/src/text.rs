@@ -146,6 +146,12 @@ pub fn photo_name(url: &str, id: u64) -> String {
     format!("zalo-{id}.{ext}")
 }
 
+/// `1:05`
+pub fn minutes(d: std::time::Duration) -> String {
+    let secs = (d.as_millis() as f64 / 1000.).round() as u64;
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
 /// Length as the server counts it.
 pub fn length(s: &str) -> usize {
     s.encode_utf16().count()
@@ -212,6 +218,12 @@ mod tests {
         assert_eq!(got, ["https://a.vn/x?y=1", "www.example.com"]);
         assert_eq!(href("www.example.com"), "https://www.example.com");
         assert!(links("không có gì").is_empty());
+    }
+
+    #[test]
+    fn lengths_of_recordings() {
+        let t = |ms| minutes(std::time::Duration::from_millis(ms));
+        assert_eq!((t(0), t(65_400), t(59_600)), ("0:00".into(), "1:05".into(), "1:00".into()));
     }
 
     #[test]

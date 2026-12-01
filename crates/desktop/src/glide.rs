@@ -35,6 +35,11 @@ impl Glide {
         self.left += px;
     }
 
+    /// Distance a frame could not use.
+    pub fn put_back(&mut self, px: f32) {
+        self.left += px;
+    }
+
     pub fn begin(&mut self, now: Instant) -> bool {
         let idle = self.last.is_none();
         if idle {
@@ -67,6 +72,22 @@ impl Glide {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn what_a_frame_cannot_use_is_not_lost() {
+        let (mut g, start) = (Glide::default(), Instant::now());
+        g.add(1000.);
+        g.begin(start);
+        let (mut moved, mut t) = (0., start);
+        for _ in 0..200 {
+            t += Duration::from_millis(16);
+            let Some(d) = g.step(t) else { break };
+            let now = d.clamp(-150., 150.);
+            g.put_back(d - now);
+            moved += now;
+        }
+        assert!((moved - 1000.).abs() < 1., "{moved}");
+    }
 
     fn run(g: &mut Glide, hz: f32) -> (f32, usize) {
         let mut now = Instant::now();

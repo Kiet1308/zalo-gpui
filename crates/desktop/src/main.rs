@@ -1,15 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 #[cfg(all(windows, feature = "bench"))]
 mod bench;
 mod chat;
 mod clipboard;
-mod forward;
+mod friend;
 mod glide;
+mod group;
 mod images;
 #[cfg(windows)]
 mod logo;
 mod model;
+mod picker;
 mod settings;
 mod shell;
 mod sidebar;
@@ -18,6 +21,7 @@ mod theme;
 mod timeline;
 #[cfg(windows)]
 mod tray;
+mod update;
 
 use gpui::{App, Entity, KeyBinding, QuitMode, TitlebarOptions, WindowOptions, actions, prelude::*, px, size};
 use model::{Changed, Login, Model};
@@ -85,6 +89,7 @@ fn main() {
         ]);
         theme::apply(cx.global::<Settings>().appearance(cx.window_appearance()), cx);
         images::init(engine.clone(), cx);
+        audio::init(engine.clone(), cx);
         let drafts = offline.is_none().then(|| model::data_dir().join("drafts.json"));
         let model = cx.new(|_| Model::new(engine.clone(), first, drafts));
 
@@ -178,8 +183,40 @@ fn main() {
             .detach();
         }
 
+        // Not on the way to the first frame, and once every few hours after that.
+        if offline.is_none() {
+            let m = model.downgrade();
+            cx.spawn(async move |cx| {
+                update::clean();
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_secs(60)).await;
+                    if m.update(cx, |m, cx| m.check_update(cx)).is_err() {
+                        break;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_secs(6 * 3600)).await;
+                }
+            })
+            .detach();
+        }
+
         open_window(&model, cx);
     });
+}
+
+/// Ends this process in favour of a new one, which is the new version after an update.
+pub fn restart(open: Option<zalo_core::Thread>, cx: &mut App) {
+    #[cfg(windows)]
+    {
+        tray::remove_icon();
+        let mut args = vec!["--handoff".to_owned()];
+        if let Some(t) = open {
+            args.extend(["--open".into(), model::tag(t)]);
+        }
+        tray::relaunch(&args);
+    }
+    #[cfg(not(windows))]
+    let _ = open;
+    cx.quit();
 }
 
 /// Brings the window forward.

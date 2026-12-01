@@ -1,7 +1,7 @@
 //! Owns the network, the store and the session on one thread. The UI talks to it over channels.
 
 use crate::{
-    Body, Contact, Conv, Error, Kind, Message, Quote, Result, Status, Sticker, Thread,
+    Body, Contact, Conv, Error, GroupChange, Kind, Message, Quote, Request, Result, Status, Sticker, Thread,
     api::{self, Api},
     crypto, download,
     http::{Client, USER_AGENT, is_zalo_host},
@@ -89,6 +89,16 @@ pub enum Cmd {
         id: u64,
         to: Vec<Thread>,
     },
+    /// A recording and its length in milliseconds.
+    SendVoice(Thread, PathBuf, u32),
+    Requests,
+    AnswerRequest(u64, bool),
+    UndoRequest(u64),
+    FindPhone(String),
+    AddFriend(u64, String),
+    Unfriend(u64),
+    CreateGroup(String, Vec<u64>),
+    ChangeGroup(u64, GroupChange),
     Reconnect,
     Logout,
 }
@@ -176,7 +186,17 @@ pub enum Event {
     Members {
         group: u64,
         list: Vec<Contact>,
+        owner: u64,
+        deputies: Vec<u64>,
     },
+    Requests(Vec<Request>),
+    /// Somebody asks to be a friend.
+    Asked(Contact),
+    /// Who has this phone number.
+    FoundPhone(String, Option<Contact>),
+    Opened(Thread),
+    /// A conversation that is over: left, or gone.
+    Closed(Thread),
     Search {
         query: String,
         hits: Vec<(Thread, Message)>,
@@ -750,7 +770,7 @@ impl Ctx {
         let ids = api.group_ids().await?;
         let mut groups = Vec::with_capacity(ids.len());
         for chunk in ids.chunks(100) {
-            groups.extend(api.groups(chunk).await?.into_iter().map(|g| g.0));
+            groups.extend(api.groups(chunk).await?.into_iter().map(|g| g.contact));
         }
         self.store.set_contacts(Kind::Group, &groups)?;
         // Cosmetic flags: a failure here keeps the last known state.
@@ -791,7 +811,7 @@ impl Ctx {
     // ---- socket ----
 
     /// Reads until the connection ends and returns its close code.
-    async fn pump(&self, mut reader: Reader, ping: Duration, attempt: &mut usize) -> u16 {
+    async fn pump(self: &Rc<Self>, mut reader: Reader, ping: Duration, attempt: &mut usize) -> u16 {
         let mut timer = tokio::time::interval(ping.max(Duration::from_secs(5)));
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         timer.tick().await;
@@ -832,7 +852,7 @@ impl Ctx {
         }
     }
 
-    fn frame(&self, cmd: u16, sub: u8, data: Value) -> Result<()> {
+    fn frame(self: &Rc<Self>, cmd: u16, sub: u8, data: Value) -> Result<()> {
         let list = |k: &str| data[k].as_array().map(Vec::as_slice).unwrap_or_default();
         match (cmd, sub) {
             (501 | 551, 0) => self.incoming(list("msgs"), Kind::User, true),
@@ -949,7 +969,7 @@ impl Ctx {
             }
             let found = match kind {
                 Kind::User => api.users(&ids).await?,
-                Kind::Group => api.groups(&ids).await?.into_iter().map(|g| g.0).collect(),
+                Kind::Group => api.groups(&ids).await?.into_iter().map(|g| g.contact).collect(),
             };
             for id in ids {
                 let t = Thread { kind, id };
@@ -980,11 +1000,22 @@ impl Ctx {
         Ok(())
     }
 
-    fn control(&self, c: &Value) {
+    fn control(self: &Rc<Self>, c: &Value) {
         if c["act_type"] == "transfer_sync2" {
             if let Some(tx) = self.sync_events.borrow().as_ref() {
                 let _ = tx.send((str_of(&c["act"]), unwrap_json(&c["data"])));
             }
+            return;
+        }
+        if let Some(kind @ ("fr" | "group")) = c["act_type"].as_str() {
+            let (kind, act, data) = (kind.to_owned(), str_of(&c["act"]), unwrap_json(&c["data"]));
+            let cx = self.clone();
+            let h = spawn_local(async move {
+                if let Err(e) = cx.social(kind, act, data).await {
+                    quiet(&e);
+                }
+            });
+            self.session.borrow_mut().push(h.abort_handle());
             return;
         }
         if c["act_type"] != "file_done" {
@@ -1420,6 +1451,63 @@ impl Ctx {
                 Ok(())
             }
             Cmd::Forward { from, id, to } => self.forward(from, id, to).await,
+            Cmd::SendVoice(t, path, ms) => self.send_voice(t, path, ms).await,
+            Cmd::Requests => {
+                let list = self.need_api()?.requests().await?;
+                self.emit(Event::Requests(list));
+                Ok(())
+            }
+            Cmd::AnswerRequest(id, accept) => {
+                self.need_api()?.answer_request(id, accept).await?;
+                self.reload_people().await
+            }
+            Cmd::UndoRequest(id) => {
+                self.need_api()?.undo_request(id).await?;
+                self.reload_requests().await
+            }
+            Cmd::FindPhone(phone) => {
+                let found = self.need_api()?.find_phone(&phone).await?;
+                if let Some(c) = &found {
+                    let t = Thread { kind: Kind::User, id: c.id };
+                    if self.store.contact(t)?.is_none() {
+                        self.store.put_contact(Kind::User, c)?;
+                    }
+                }
+                self.emit(Event::FoundPhone(phone, found));
+                Ok(())
+            }
+            Cmd::AddFriend(id, message) => {
+                self.need_api()?.request_friend(id, &message).await?;
+                self.emit(Event::Notice("Đã gửi lời mời kết bạn".into()));
+                self.reload_requests().await
+            }
+            Cmd::Unfriend(id) => {
+                self.need_api()?.unfriend(id).await?;
+                self.reload_people().await
+            }
+            Cmd::CreateGroup(name, members) => {
+                let api = self.need_api()?;
+                let id = api.create_group(&name, &members).await?;
+                let t = Thread { kind: Kind::Group, id };
+                self.reload_group(id).await?;
+                self.store.ensure_conv(t)?;
+                self.store.start(t)?;
+                self.show_lists();
+                self.emit(Event::Opened(t));
+                Ok(())
+            }
+            Cmd::ChangeGroup(id, change) => {
+                self.need_api()?.change_group(id, &change).await?;
+                if matches!(change, GroupChange::Leave | GroupChange::Disband) {
+                    let t = Thread { kind: Kind::Group, id };
+                    self.store.forget_group(id)?;
+                    self.emit(Event::Closed(t));
+                    self.show_lists();
+                    return Ok(());
+                }
+                self.reload_group(id).await?;
+                self.members(id).await
+            }
             Cmd::Reconnect => {
                 self.reconnect.notify_one();
                 Ok(())
@@ -1569,6 +1657,14 @@ impl Ctx {
                 let url = self.store.sticker(id).unwrap_or_default();
                 self.send_sticker(t, Sticker { id, cate, kind, url }).await
             }
+            Body::Voice { url, ms } => {
+                let Some(path) = self.store.own_file(&url).filter(|p| p.is_file()) else {
+                    return Err(Error::Other("Bản ghi âm không còn trên máy".into()));
+                };
+                self.store.discard(t, cli)?;
+                self.emit(Event::Discarded { thread: t, cli });
+                self.send_voice(t, path, ms).await
+            }
             Body::Photo { url, .. } | Body::File { url, .. } => {
                 let Some(path) = self.store.own_file(&url).filter(|p| p.is_file()) else {
                     return Err(Error::Other("Hãy chọn lại tệp để gửi".into()));
@@ -1597,7 +1693,6 @@ impl Ctx {
                 Some((url, format!("anh-{id}.{}", photo_ext(url))))
             }
             Body::Video { url, .. } => Some((url, format!("video-{id}.mp4"))),
-            Body::Voice { url } => Some((url, format!("thoai-{id}.m4a"))),
             Body::File { url, name, .. } => Some((url, name.clone())),
             _ => None,
         };
@@ -1615,6 +1710,9 @@ impl Ctx {
             if let Some(text) = &text {
                 results.push(self.send_text(t, text.clone(), None, vec![]).await);
             }
+            if let Body::Voice { url, ms } = &m.body {
+                results.push(self.forward_voice(t, url, *ms).await);
+            }
             if let Body::Sticker { id, cate, kind } = m.body {
                 let url = self.store.sticker(id).unwrap_or_default();
                 results.push(self.send_sticker(t, Sticker { id, cate, kind, url }).await);
@@ -1631,6 +1729,16 @@ impl Ctx {
         Ok(())
     }
 
+    /// The server keeps the recording; only a new message has to point at it.
+    async fn forward_voice(&self, t: Thread, url: &str, ms: u32) -> Result<()> {
+        let cli = self.pending(t, Body::Voice { url: url.to_owned(), ms }, "chat.voice", None)?;
+        let res = match self.api_soon().await {
+            Ok(api) => api.send_voice(t, cli, url, 0).await,
+            Err(e) => Err(e),
+        };
+        self.settle(t, cli, res)
+    }
+
     /// A file on disk with what a message links to, for sending it again.
     async fn local_copy(&self, url: &str, name: &str) -> Result<PathBuf> {
         if let Some(path) = self.store.own_file(url).filter(|p| p.is_file()) {
@@ -1644,6 +1752,23 @@ impl Ctx {
         let source = source.ok_or_else(|| Error::Other("Tệp nằm ngoài máy chủ Zalo".into()))?;
         let dir = std::env::temp_dir().join("zalo-gpui").join(format!("fw-{}", self.next_cli()));
         download::save(&self.media, source, &dir, name, |_, _| {}).await
+    }
+
+    async fn send_voice(&self, t: Thread, path: PathBuf, ms: u32) -> Result<()> {
+        let url = format!("local:{}", self.next_cli());
+        self.store.set(&url, &path.to_string_lossy())?;
+        let cli = self.pending(t, Body::Voice { url: url.clone(), ms }, "chat.voice", None)?;
+        let res: Result<u64> = async {
+            let size = std::fs::metadata(&path)?.len();
+            let up = self.upload(t, cli, &url, &path, None).await?;
+            let Some(link) = up.params.get("fileUrl").map(str_of) else {
+                return Err(Error::Other("Máy chủ không nhận bản ghi âm".into()));
+            };
+            self.need_api()?.send_voice(t, cli, &link, size).await
+        }
+        .await;
+        self.emit(Event::Stopped(url));
+        self.settle(t, cli, res)
     }
 
     async fn send_sticker(&self, t: Thread, s: Sticker) -> Result<()> {
@@ -1740,15 +1865,72 @@ impl Ctx {
         Ok(())
     }
 
+    async fn reload_requests(&self) -> Result<()> {
+        let list = self.need_api()?.requests().await?;
+        self.emit(Event::Requests(list));
+        Ok(())
+    }
+
+    /// Friends and requests, after one became the other.
+    async fn reload_people(&self) -> Result<()> {
+        let api = self.need_api()?;
+        self.store.set_contacts(Kind::User, &api.friends().await?)?;
+        self.add_cloud()?;
+        self.show_lists();
+        self.reload_requests().await
+    }
+
+    async fn reload_group(&self, id: u64) -> Result<()> {
+        if let Some(g) = self.need_api()?.groups(&[id]).await?.pop() {
+            self.store.put_contact(Kind::Group, &g.contact)?;
+            self.show_conv(Thread { kind: Kind::Group, id });
+            self.show_lists();
+        }
+        Ok(())
+    }
+
+    /// News about friends and groups, told by the server as it happens.
+    async fn social(self: Rc<Self>, kind: String, act: String, data: Value) -> Result<()> {
+        match (kind.as_str(), act.as_str()) {
+            ("fr", "req_v2") => {
+                let from = id_of(&data["fromUid"]);
+                if from != self.me.get()
+                    && let Some(who) = self.need_api()?.users(&[from]).await?.pop()
+                {
+                    self.emit(Event::Asked(who));
+                }
+                self.reload_requests().await
+            }
+            ("fr", "add" | "remove") => self.reload_people().await,
+            ("fr", "reject" | "undo_req") => self.reload_requests().await,
+            (
+                "group",
+                "join" | "leave" | "remove_member" | "update" | "update_avatar" | "add_admin" | "remove_admin",
+            ) => {
+                let id = id_of(&data["groupId"]);
+                let me = self.me.get();
+                let gone = data["updateMembers"].as_array().is_some_and(|l| l.iter().any(|m| id_of(&m["id"]) == me));
+                if gone && matches!(act.as_str(), "leave" | "remove_member") {
+                    self.store.forget_group(id)?;
+                    self.emit(Event::Closed(Thread { kind: Kind::Group, id }));
+                    self.show_lists();
+                    return Ok(());
+                }
+                self.reload_group(id).await
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn members(&self, group: u64) -> Result<()> {
         let Some(api) = self.api() else { return Ok(()) };
-        let ids = api.groups(&[group]).await?.pop().map(|g| g.1).unwrap_or_default();
-        let mut list = Vec::with_capacity(ids.len());
-        for chunk in ids.chunks(100) {
+        let Some(info) = api.groups(&[group]).await?.pop() else { return Ok(()) };
+        let mut list = Vec::with_capacity(info.members.len());
+        for chunk in info.members.chunks(100) {
             list.extend(api.members(chunk).await?);
         }
         list.sort_by_cached_key(|c| c.name.to_lowercase());
-        self.emit(Event::Members { group, list });
+        self.emit(Event::Members { group, list, owner: info.owner, deputies: info.deputies });
         Ok(())
     }
 

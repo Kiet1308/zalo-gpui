@@ -2,16 +2,22 @@
 
 use crate::{
     chat::Chat,
-    model::{Changed, Login, Model},
+    friend::{AddFriend, Close},
+    model::{Changed, Dialog, Login, Model},
+    picker::{Done, Picker, Purpose},
     settings,
     sidebar::Sidebar,
     theme::{Colors, appear, colors, icon},
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Entity, Focusable, FontWeight, ObjectFit, SharedString, StyleRefinement,
-    Subscription, Window, WindowControlArea, div, img, prelude::*, px, relative,
+    AnyElement, AnyView, ClipboardItem, Context, Entity, Focusable, FontWeight, ObjectFit, Point, SharedString,
+    StyleRefinement, Subscription, Window, WindowControlArea, anchored, deferred, div, img, prelude::*, px, relative,
 };
-use gpui_base::{TextSelection, TextSelectionLayer, input::Copy};
+use gpui_base::{
+    TextSelection, TextSelectionLayer,
+    input::{Copy, TextareaState},
+};
+use std::collections::HashSet;
 use zalo_core::{
     Cmd,
     engine::{Net, SyncState},
@@ -21,8 +27,10 @@ pub struct Shell {
     pub model: Entity<Model>,
     pub sidebar: Entity<Sidebar>,
     pub chat: Option<Entity<Chat>>,
+    composer: Entity<TextareaState>,
     /// Waiting for its first page; the previous chat stays on screen so switching does not flash.
     next: Option<(Entity<Chat>, Subscription)>,
+    dialog: Option<(AnyView, Subscription)>,
     _subs: [Subscription; 3],
 }
 
@@ -32,9 +40,15 @@ impl Shell {
         let subs = [
             cx.subscribe_in(&model, window, |this, model, e, window, cx| match e {
                 Changed::Select(t) => {
-                    let chat = cx.new(|cx| Chat::new(model.clone(), *t, window, cx));
-                    let ready = cx.observe(&chat, |this, chat, cx| {
+                    let input = this.composer.clone();
+                    let chat = cx.new(|cx| Chat::new(model.clone(), input, *t, window, cx));
+                    let ready = cx.observe_in(&chat, window, |this, chat, window, cx| {
                         if chat.read(cx).timeline.read(cx).loaded {
+                            // The field changes hands at the moment the conversation on screen does.
+                            if let Some(old) = this.chat.take() {
+                                old.update(cx, |c, _| c.leave());
+                            }
+                            chat.update(cx, |c, cx| c.enter(window, cx));
                             this.chat = Some(chat);
                             this.next = None;
                             cx.notify();
@@ -56,6 +70,9 @@ impl Shell {
                     title(unread, window);
                 }
                 Changed::Dismiss => {
+                    if this.dialog.take().is_some() {
+                        cx.notify();
+                    }
                     let chat = this.chat.clone();
                     let searching = this.sidebar.read(cx).search.focus_handle(cx).is_focused(window);
                     let done = searching && this.sidebar.update(cx, |s, cx| s.dismiss(window, cx));
@@ -77,7 +94,8 @@ impl Shell {
                         chat.update(cx, |c, cx| c.open_find(window, cx));
                     }
                 }
-                Changed::Chat(..) | Changed::Transfers => {}
+                Changed::Dialog(d) => this.open_dialog(*d, window, cx),
+                Changed::Chat(..) | Changed::Transfers | Changed::FoundPhone => {}
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
@@ -93,7 +111,45 @@ impl Shell {
         settings::apply_theme(window, cx);
         let active = window.is_window_active();
         model.update(cx, |m, _| m.window_active = active);
-        Self { model, sidebar, chat: None, next: None, _subs: subs }
+        let composer = cx.new(|cx| Chat::field(window, cx));
+        Self { model, sidebar, chat: None, composer, next: None, dialog: None, _subs: subs }
+    }
+
+    fn open_dialog(&mut self, which: Dialog, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.model.clone();
+        self.dialog = Some(match which {
+            Dialog::NewGroup => {
+                let purpose = Purpose {
+                    title: "Tạo nhóm",
+                    action: "Tạo nhóm",
+                    about: String::new(),
+                    least: 2,
+                    most: 100,
+                    friends: Some(HashSet::new()),
+                    named: true,
+                };
+                let view = cx.new(|cx| Picker::new(model, purpose, window, cx));
+                let sub = cx.subscribe(&view, |this, _, e: &Done, cx| {
+                    if let Done::Pick(list, name) = e {
+                        let people = list.iter().map(|t| t.id).collect();
+                        this.model.read(cx).send(Cmd::CreateGroup(name.clone(), people));
+                    }
+                    this.close_dialog(cx);
+                });
+                (view.into(), sub)
+            }
+            Dialog::AddFriend => {
+                let view = cx.new(|cx| AddFriend::new(model, window, cx));
+                let sub = cx.subscribe(&view, |this, _, _: &Close, cx| this.close_dialog(cx));
+                (view.into(), sub)
+            }
+        });
+        cx.notify();
+    }
+
+    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialog = None;
+        cx.notify();
     }
 
     fn sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -410,7 +466,12 @@ impl Render for Shell {
         } else {
             base.child(self.sign_in(cx))
         };
-        base.when_some(notice, |d, text| {
+        let dialog = self.dialog.as_ref().map(|d| {
+            let view = window.viewport_size();
+            let cover = div().w(view.width).h(view.height).child(d.0.clone());
+            deferred(anchored().position(Point::default()).child(cover)).with_priority(2)
+        });
+        base.children(dialog).when_some(notice, |d, text| {
             d.child(
                 div().absolute().top(px(112.)).left_0().w_full().flex().justify_center().child(appear(
                     ("notice", text.len()),

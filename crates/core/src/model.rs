@@ -73,6 +73,9 @@ pub enum Body {
     },
     Voice {
         url: String,
+        /// Length in milliseconds, 0 when unknown.
+        #[serde(default)]
+        ms: u32,
     },
     File {
         url: String,
@@ -285,6 +288,22 @@ fn quote_attach(a: &Value) -> String {
     if title.is_empty() { "[Đính kèm]".into() } else { one_line(&title) }
 }
 
+/// Calls leave a message behind that tells how they went.
+fn call(c: &Value) -> Option<Body> {
+    let secs = int_of(&unwrap_json(&c["params"])["duration"]).max(0);
+    let label = match str_of(&c["action"]).as_str() {
+        "recommened.misscall" => "Cuộc gọi nhỡ".to_owned(),
+        "recommened.calltime" if secs > 0 => format!("Cuộc gọi, {}:{:02}", secs / 60, secs % 60),
+        "recommened.calltime" => "Cuộc gọi".to_owned(),
+        "recommened.calling" | "recommened.receivecall" => "Đang gọi, hãy nghe trên điện thoại".to_owned(),
+        _ => return None,
+    };
+    match Body::unknown(c) {
+        Body::Other { raw, .. } => Some(Body::Other { label, raw }),
+        _ => None,
+    }
+}
+
 pub fn parse_body(msg_type: &str, c: &Value) -> Body {
     if let Value::String(text) = c {
         return Body::Text { text: text.clone() };
@@ -316,10 +335,11 @@ pub fn parse_body(msg_type: &str, c: &Value) -> Body {
             h: dim(&p["video_height"]),
             secs: (int_of(&p["duration"]).max(0) / 1000) as u32,
         },
-        "chat.voice" => Body::Voice { url: href() },
+        "chat.voice" => Body::Voice { url: href(), ms: int_of(&p["duration"]).clamp(0, 3_600_000) as u32 },
         "share.file" => {
             Body::File { url: href(), name: str_of(&c["title"]), size: int_of(&p["fileSize"]).max(0) as u64 }
         }
+        "chat.recommended" if call(c).is_some() => call(c).unwrap_or_else(|| Body::unknown(c)),
         "chat.link" | "chat.recommended" => {
             Body::Link { url: href(), title: str_of(&c["title"]), desc: str_of(&c["description"]), thumb: thumb() }
         }
@@ -380,6 +400,16 @@ mod tests {
         assert_eq!(parse_body("share.file", &file), Body::File { url: "u".into(), name: "a.zip".into(), size: 1234 });
         assert!(matches!(parse_body("weird", &json!({})), Body::Other { .. }));
         assert!(matches!(parse_body("chat.photo", &Value::Null), Body::Photo { .. }));
+    }
+
+    #[test]
+    fn calls_tell_how_they_went() {
+        let c = |action: &str, params: &str| {
+            parse_body("chat.recommended", &json!({ "action": action, "title": "x", "params": params })).preview()
+        };
+        assert_eq!(c("recommened.misscall", ""), "Cuộc gọi nhỡ");
+        assert_eq!(c("recommened.calltime", r#"{"duration":75}"#), "Cuộc gọi, 1:15");
+        assert_eq!(c("recommened.user", ""), parse_body("chat.recommended", &json!({ "title": "x" })).preview());
     }
 
     #[test]

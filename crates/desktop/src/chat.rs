@@ -1,17 +1,19 @@
 use crate::{
+    audio::{AudioHandle, LONGEST, Recorder},
     clipboard::Picture,
-    forward::{Done, Forward},
+    group::GroupPanel,
     images,
     model::{Changed, ChatEvent, Draft, Kept, Model},
+    picker::{Done, Picker, Purpose},
     settings::{self, Settings},
-    sidebar::{avatar, direct},
+    sidebar::avatar,
     text,
     theme::{appear, colors, icon},
     timeline::{Ask, Timeline},
 };
 use gpui::{
-    AnyElement, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, FontWeight,
-    KeyDownEvent, MouseButton, ObjectFit, PathPromptOptions, Pixels, Point, SharedString, StyleRefinement,
+    AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
+    FontWeight, KeyDownEvent, MouseButton, ObjectFit, PathPromptOptions, Pixels, Point, SharedString, StyleRefinement,
     Subscription, Task, Window, anchored, deferred, div, img, prelude::*, px,
 };
 use gpui_base::input::{
@@ -22,7 +24,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use zalo_core::{Body, Cmd, Contact, Kind, Message, REACTIONS, Status, Sticker, Thread};
+use zalo_core::{Body, Cmd, Contact, Kind, Message, REACTIONS, Status, Sticker, Thread, reaction_emoji};
 
 /// Faces, hands, hearts, animals and nature, food, things, signs.
 const EMOJI: &str = "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😙 😚 😋 😛 😝 😜 🤪 🤨 🧐 🤓 😎 🤩 🥳 😏 😒 😞 \
@@ -47,6 +49,23 @@ struct Viewer {
     /// Keeps the keyboard away from the composer underneath.
     focus: FocusHandle,
 }
+
+/// A voice message being made.
+enum Recording {
+    /// The microphone is being opened. Dropping the task calls it off.
+    Opening {
+        _wait: Task<()>,
+    },
+    On {
+        recorder: Recorder,
+        _tick: Task<()>,
+    },
+    /// Being written and handed over.
+    Ending,
+}
+
+/// Title, picture and the line below: what the top of the chat shows.
+type Head = (SharedString, String, String);
 
 /// The search bar of this conversation.
 struct Finder {
@@ -140,9 +159,16 @@ pub struct Chat {
     panel: Option<Panel>,
     viewer: Option<Viewer>,
     finder: Option<Finder>,
-    forward: Option<(Entity<Forward>, Subscription)>,
+    forward: Option<(Entity<Picker>, Subscription)>,
+    /// Members and what can be done with them, in a group.
+    group: Option<Entity<GroupPanel>>,
+    reacts: Option<(Point<Pixels>, u64)>,
+    recording: Option<Recording>,
     members: Vec<Contact>,
     show_members: bool,
+    /// On screen, and the one the shared field writes for.
+    live: bool,
+    shown_head: Head,
     typing: Option<(String, Task<()>)>,
     last_typing: Option<Instant>,
     /// Group members matching the `@name` being typed, and where it starts.
@@ -154,27 +180,30 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub fn new(model: Entity<Model>, thread: Thread, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let input = cx.new(|cx| {
-            let draft = model.read(cx).drafts.get(&thread).map(|d| d.text.clone()).unwrap_or_default();
-            TextareaState::new(window, cx)
-                .default_value(draft)
-                .auto_grow(1, 7)
-                .submit_on_enter(true)
-                .placeholder("Nhập tin nhắn, Shift+Enter để xuống dòng")
-        });
+    /// The field messages are written in. One for all conversations: moving the focus to another one would make
+    /// gpui paint the whole window again.
+    pub fn field(window: &mut Window, cx: &mut Context<TextareaState>) -> TextareaState {
+        TextareaState::new(window, cx)
+            .auto_grow(1, 7)
+            .submit_on_enter(true)
+            .placeholder("Nhập tin nhắn, Shift+Enter để xuống dòng")
+    }
+
+    pub fn new(
+        model: Entity<Model>,
+        input: Entity<TextareaState>,
+        thread: Thread,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let sticker_query = cx.new(|cx| InputState::new(window, cx).placeholder("Tìm nhãn dán, ví dụ: vui, chào"));
-        input.update(cx, |i, cx| {
-            let end = i.value().len();
-            i.set_selected_range(end..end, cx);
-            i.focus(window, cx);
-        });
 
         let timeline = cx.new(|cx| Timeline::new(model.clone(), thread, cx));
         let subs = [
             cx.subscribe_in(&timeline, window, |this, _, e, window, cx| {
                 match e {
                     Ask::Menu { at, id, cli } => this.menu = Some((*at, *id, *cli)),
+                    Ask::Reacts { at, id } => this.reacts = Some((*at, *id)),
                     Ask::View(url) => {
                         let mut photos = this.timeline.read(cx).photos();
                         let at = photos.iter().position(|p| p.0 == *url).unwrap_or_else(|| {
@@ -199,11 +228,19 @@ impl Chat {
                         this.apply(e, cx);
                     }
                 }
-                Changed::Lists | Changed::App => cx.notify(),
+                Changed::Lists | Changed::App => {
+                    let head = this.head(cx);
+                    if head != this.shown_head {
+                        this.shown_head = head;
+                        cx.notify();
+                    }
+                }
                 Changed::Transfers => this.timeline.update(cx, |_, cx| cx.notify()),
                 _ => {}
             }),
+            // The field is shared: what happens in it concerns only the conversation on screen.
             cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| match e {
+                _ if !this.live => {}
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                 InputEvent::Change => this.typed(cx),
                 _ => {}
@@ -220,6 +257,7 @@ impl Chat {
         if thread.kind == Kind::Group {
             model.read(cx).send(Cmd::Members(thread.id));
         }
+        let group = (thread.kind == Kind::Group).then(|| cx.new(|_| GroupPanel::new(model.clone(), thread.id)));
         let kept = model.read(cx).drafts.get(&thread).map(|d| d.files.clone()).unwrap_or_default();
         let files = kept.into_iter().filter_map(|k| match k {
             Kept::File(path) => Attach::file(path),
@@ -242,8 +280,13 @@ impl Chat {
             viewer: None,
             finder: None,
             forward: None,
+            group,
+            reacts: None,
+            recording: None,
             members: vec![],
             show_members: false,
+            live: false,
+            shown_head: Default::default(),
             typing: None,
             last_typing: None,
             suggest: vec![],
@@ -251,6 +294,37 @@ impl Chat {
             pick: 0,
             _subs: subs,
         }
+    }
+
+    /// Takes over the shared field, with what was being written here.
+    pub fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.live = true;
+        self.shown_head = self.head(cx);
+        let draft = self.model.read(cx).drafts.get(&self.thread).map(|d| d.text.clone()).unwrap_or_default();
+        self.input.update(cx, |i, cx| {
+            let end = draft.len();
+            i.set_value(draft, window, cx);
+            i.set_selected_range(end..end, cx);
+            i.focus(window, cx);
+        });
+    }
+
+    /// Lets go of the shared field. Nothing that happens in it counts for this conversation any more.
+    pub fn leave(&mut self) {
+        self.live = false;
+    }
+
+    fn head(&self, cx: &App) -> Head {
+        let m = self.model.read(cx);
+        let (title, pic) = m.describe(self.thread);
+        let sub = match (&self.typing, m.person(self.thread)) {
+            (Some((name, _)), _) if name.is_empty() || self.thread.kind == Kind::User => "Đang soạn tin…".to_owned(),
+            (Some((name, _)), _) => format!("{name} đang soạn tin…"),
+            (None, Some(p)) if self.thread.kind == Kind::Group => format!("{} thành viên", p.extra),
+            (None, Some(p)) => text::last_seen(p.extra),
+            (None, None) => String::new(),
+        };
+        (title, pic, sub)
     }
 
     fn me(&self, cx: &Context<Self>) -> u64 {
@@ -276,12 +350,15 @@ impl Chat {
                 });
                 self.typing = Some((name, clear));
             }
-            ChatEvent::Members(list) => {
+            ChatEvent::Members { list, owner, deputies } => {
                 let faces = list.iter().map(|c| (c.id, c.avatar.clone())).collect();
                 self.timeline.update(cx, |t, cx| {
                     t.faces = faces;
                     cx.notify();
                 });
+                if let Some(group) = &self.group {
+                    group.update(cx, |g, cx| g.set(list.clone(), owner, deputies, cx));
+                }
                 self.members = list;
             }
             ChatEvent::Stickers(list) => self.stickers = list,
@@ -308,7 +385,11 @@ impl Chat {
             cx.notify();
             return true;
         }
-        let closed = self.forward.take().is_some()
+        let inner = self.group.as_ref().is_some_and(|g| g.update(cx, |g, cx| g.dismiss(cx)));
+        let closed = inner
+            || self.reacts.take().is_some()
+            || self.recording.take().is_some()
+            || self.forward.take().is_some()
             || self.menu.take().is_some()
             || self.finder.take().is_some()
             || !std::mem::take(&mut self.suggest).is_empty()
@@ -407,10 +488,19 @@ impl Chat {
 
     fn open_forward(&mut self, m: &Message, window: &mut Window, cx: &mut Context<Self>) {
         let (from, id, model) = (self.thread, m.id, self.model.clone());
-        let what = m.body.preview();
-        let picker = cx.new(|cx| Forward::new(model, what, window, cx));
+        let purpose = Purpose {
+            title: "Chuyển tiếp",
+            action: "Gửi",
+            about: m.body.preview(),
+            least: 1,
+            // More at once looks like spam to Zalo.
+            most: 10,
+            friends: None,
+            named: false,
+        };
+        let picker = cx.new(|cx| Picker::new(model, purpose, window, cx));
         let sub = cx.subscribe_in(&picker, window, move |this, _, e: &Done, window, cx| {
-            if let Done::Send(to) = e {
+            if let Done::Pick(to, _) = e {
                 this.cmd(Cmd::Forward { from, id, to: to.clone() }, cx);
             }
             this.forward = None;
@@ -419,6 +509,161 @@ impl Chat {
         });
         self.forward = Some((picker, sub));
         cx.notify();
+    }
+
+    // ---- voice ----
+
+    fn record(&mut self, cx: &mut Context<Self>) {
+        if self.recording.is_some() {
+            return;
+        }
+        // Not into the microphone, please.
+        cx.global::<AudioHandle>().0.clone().update(cx, |a, cx| a.stop(cx));
+        let open = cx.background_spawn(async { Recorder::start() });
+        let wait = cx.spawn(async move |this, cx| {
+            let opened = open.await;
+            this.update(cx, |this, cx| {
+                // Dropping the recorder closes the microphone again when this was called off.
+                if !matches!(this.recording, Some(Recording::Opening { .. })) {
+                    return;
+                }
+                match opened {
+                    Ok(recorder) => {
+                        let _tick = cx.spawn(async move |this, cx| {
+                            loop {
+                                cx.background_executor().timer(Duration::from_millis(250)).await;
+                                let more = this.update(cx, |this, cx| {
+                                    cx.notify();
+                                    match &this.recording {
+                                        Some(Recording::On { recorder, .. }) if recorder.since.elapsed() > LONGEST => {
+                                            this.end_recording(cx);
+                                            false
+                                        }
+                                        Some(Recording::On { .. }) => true,
+                                        _ => false,
+                                    }
+                                });
+                                if !more.unwrap_or(false) {
+                                    break;
+                                }
+                            }
+                        });
+                        this.recording = Some(Recording::On { recorder, _tick });
+                    }
+                    Err(e) => {
+                        this.recording = None;
+                        this.complain(e, cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.recording = Some(Recording::Opening { _wait: wait });
+        cx.notify();
+    }
+
+    /// Sends what was recorded.
+    fn end_recording(&mut self, cx: &mut Context<Self>) {
+        let Some(Recording::On { recorder, .. }) = self.recording.take() else { return };
+        // A slip of the finger.
+        if recorder.since.elapsed() < Duration::from_millis(700) {
+            return cx.notify();
+        }
+        self.recording = Some(Recording::Ending);
+        let save = cx.background_spawn(async move {
+            let path = write_temp("thoai.m4a", &[]).map_err(|e| format!("Không lưu được bản ghi âm: {e}"))?;
+            let length = recorder.finish(&path)?;
+            Ok::<_, String>((path, length))
+        });
+        cx.spawn(async move |this, cx| {
+            let saved = save.await;
+            this.update(cx, |this, cx| {
+                this.recording = None;
+                match saved {
+                    Ok((path, length)) => {
+                        this.cmd(Cmd::SendVoice(this.thread, path, length.as_millis() as u32), cx);
+                        this.timeline.update(cx, |t, cx| t.follow_end(cx));
+                    }
+                    Err(e) => this.complain(e, cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Takes the place of the composer while recording.
+    fn recording_bar(&self, r: &Recording, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let text = match r {
+            Recording::Opening { .. } => "Đang mở micro…".to_owned(),
+            Recording::On { recorder, .. } => format!("Đang ghi âm {}", text::minutes(recorder.since.elapsed())),
+            Recording::Ending => "Đang gửi…".into(),
+        };
+        div()
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_size(px(13.5))
+            .child(div().size(px(10.)).rounded_full().bg(c.danger))
+            .child(div().flex_1().child(text))
+            .child(self.button("record-cancel", "close", false, cx, |this, _, window, cx| {
+                this.recording = None;
+                this.focus(window, cx);
+                cx.notify();
+            }))
+            .child(self.button("record-send", "send", true, cx, |this, _, window, cx| {
+                this.end_recording(cx);
+                this.focus(window, cx);
+            }))
+            .into_any_element()
+    }
+
+    /// Who reacted to a message, and how.
+    fn reacts_panel(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (at, id) = self.reacts?;
+        let c = colors(cx);
+        let m = self.timeline.read(cx).message(id, 0)?;
+        let me = self.me(cx);
+        let name = |uid: u64| {
+            let member = self.members.iter().find(|m| m.id == uid).map(|m| m.name.clone());
+            let known = || self.model.read(cx).describe(Thread { kind: Kind::User, id: uid }).0.to_string();
+            if uid == me { "Bạn".into() } else { member.unwrap_or_else(known) }
+        };
+        let rows = m.reacts.iter().take(100).map(|(uid, code)| {
+            div()
+                .px_2()
+                .py(px(4.))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().flex_1().min_w_0().truncate().child(name(*uid)))
+                .child(div().text_size(px(16.)).child(reaction_emoji(code)))
+        });
+        let panel = div()
+            .id("reacts-panel")
+            .occlude()
+            .w(px(230.))
+            .max_h(px(300.))
+            .overflow_y_scroll()
+            .p_1()
+            .rounded_lg()
+            .bg(c.panel)
+            .border_1()
+            .border_color(c.border)
+            .shadow_lg()
+            .text_size(px(13.))
+            .text_color(c.text)
+            .children(rows)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.reacts = None;
+                cx.notify();
+            }));
+        Some(deferred(anchored().position(at).snap_to_window().child(appear("reacts-in", panel))).into_any_element())
     }
 
     fn copy_photo(&self, url: String, cx: &mut Context<Self>) {
@@ -503,6 +748,9 @@ impl Chat {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.live {
+            return;
+        }
         if let Some((_, name)) = self.suggest.get(self.pick).cloned() {
             return self.accept_mention(&name, window, cx);
         }
@@ -565,6 +813,10 @@ impl Chat {
 
     /// Remembers what is being written, for when this conversation is opened again.
     fn keep(&self, cx: &mut Context<Self>) {
+        // The field holds another conversation's text by now.
+        if !self.live {
+            return;
+        }
         let files = self.files.iter().filter_map(|f| match f {
             Attach::File(p, _) => Some(Kept::File(p.clone())),
             Attach::Text { text, name, .. } => Some(Kept::Text { name: name.read(cx).value(), text: text.clone() }),
@@ -743,15 +995,7 @@ impl Chat {
 
     fn header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
-        let m = self.model.read(cx);
-        let (title, pic) = m.describe(self.thread);
-        let sub = match (&self.typing, m.person(self.thread)) {
-            (Some((name, _)), _) if name.is_empty() || self.thread.kind == Kind::User => "Đang soạn tin…".to_owned(),
-            (Some((name, _)), _) => format!("{name} đang soạn tin…"),
-            (None, Some(p)) if self.thread.kind == Kind::Group => format!("{} thành viên", p.extra),
-            (None, Some(p)) => text::last_seen(p.extra),
-            (None, None) => String::new(),
-        };
+        let (title, pic, sub) = self.head(cx);
         let group = self.thread.kind == Kind::Group;
         div()
             .h(px(60.))
@@ -978,8 +1222,9 @@ impl Chat {
             .when(!self.suggest.is_empty(), |d| d.child(self.mention_panel(cx)))
             .when(panel == Some(Panel::Emoji), |d| d.child(self.emoji_panel(cx)))
             .when(panel == Some(Panel::Stickers), |d| d.child(self.sticker_panel(window, cx)))
-            .child(
-                div()
+            .child(match &self.recording {
+                Some(r) => self.recording_bar(r, cx),
+                None => div()
                     .flex()
                     .items_end()
                     .gap_1()
@@ -1020,8 +1265,12 @@ impl Chat {
                             }))
                             .child(Textarea::new(&self.input)),
                     )
-                    .child(self.button("send", "send", ready, cx, |this, _, window, cx| this.send(window, cx))),
-            )
+                    .when(!ready, |d| {
+                        d.child(self.button("record", "mic", false, cx, |this, _, _, cx| this.record(cx)))
+                    })
+                    .child(self.button("send", "send", ready, cx, |this, _, window, cx| this.send(window, cx)))
+                    .into_any_element(),
+            })
             .into_any_element()
     }
 
@@ -1257,61 +1506,6 @@ impl Chat {
             .into_any_element()
     }
 
-    fn members_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let c = colors(cx);
-        div()
-            .w(px(250.))
-            .flex_none()
-            .h_full()
-            // In a narrow window it lies over the chat instead of squeezing it.
-            .when(window.viewport_size().width < px(900.), |d| d.absolute().right_0().top_0().occlude().shadow_lg())
-            .bg(c.panel)
-            .border_l_1()
-            .border_color(c.border)
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .p_3()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Thành viên ({})", self.members.len())),
-            )
-            .child(
-                gpui::uniform_list(
-                    "member-list",
-                    self.members.len(),
-                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
-                        range
-                            .filter_map(|i| {
-                                let m = this.members.get(i)?.clone();
-                                let t = direct(&m);
-                                Some(
-                                    div()
-                                        .id(i)
-                                        .w_full()
-                                        .h(px(48.))
-                                        .px_3()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(c.hover))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.model.update(cx, |m, cx| m.select(t, cx))
-                                        }))
-                                        .child(avatar(&m.avatar, &m.name, 32., &c, window, cx))
-                                        .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).child(m.name)),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .flex_1(),
-            )
-            .into_any_element()
-    }
-
     fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss(cx);
         self.focus(window, cx);
@@ -1447,6 +1641,7 @@ impl Render for Chat {
         let c = colors(cx);
         let viewer = self.viewer.as_ref().map(|v| self.viewer(v, window, cx));
         let menu = self.menu(cx);
+        let reacts = self.reacts_panel(cx);
         let finder = self.finder.as_ref().map(|f| self.find_bar(f, cx));
         let forward = self.forward.as_ref().map(|f| {
             let view = window.viewport_size();
@@ -1500,8 +1695,15 @@ impl Render for Chat {
                             .child("Thả tệp vào đây để gửi"),
                     ),
             )
-            .when(self.show_members, |d| d.child(self.members_panel(window, cx)))
+            .children(self.group.clone().filter(|_| self.show_members).map(|g| {
+                let panel = div().w(px(260.)).flex_none().h_full();
+                let panel = panel.child(g.cached(StyleRefinement::default().size_full()));
+                // In a narrow window it lies over the chat instead of squeezing it.
+                let narrow = window.viewport_size().width < px(900.);
+                panel.when(narrow, |d| d.absolute().right_0().top_0().occlude().shadow_lg())
+            }))
             .children(menu)
+            .children(reacts)
             .children(viewer)
             .children(forward)
     }

@@ -30,6 +30,7 @@ const PHASES: &[Phase] = &[
     Phase { name: "gõ phím", frames: 400, step: type_text, probe: typed },
     Phase { name: "chuyển chat liên tục", frames: 400, step: switch, probe: chat_at },
     Phase { name: "tìm kiếm", frames: 120, step: search, probe: sidebar_at },
+    Phase { name: "cuộn sau khi nghỉ", frames: 60, step: |s, _, _, cx| scroll_chat(s, -70., cx), probe: chat_at },
 ];
 
 fn scroll_sidebar(s: &Entity<Shell>, i: usize, _: &mut Window, cx: &mut App) {
@@ -121,6 +122,7 @@ struct Run {
     per_ms: f64,
     phase: usize,
     frame: usize,
+    rested: bool,
     last: (u64, Instant),
     /// (main thread CPU ms, wall ms) of each frame.
     samples: Vec<(f64, f64)>,
@@ -135,6 +137,7 @@ pub fn start(shell: Entity<Shell>, out: PathBuf, window: &mut Window) {
         per_ms: calibrate(),
         phase: 0,
         frame: 0,
+        rested: false,
         last: (cycles(), Instant::now()),
         samples: vec![],
         report: String::new(),
@@ -145,6 +148,17 @@ pub fn start(shell: Entity<Shell>, out: PathBuf, window: &mut Window) {
 
 fn schedule(run: Rc<RefCell<Run>>, window: &mut Window) {
     window.on_next_frame(move |window, cx| {
+        // Long enough for everything that happens when the program is left alone.
+        if run.borrow().rests() {
+            run.borrow_mut().rested = true;
+            let wait = cx.background_executor().timer(Duration::from_millis(4500));
+            return window
+                .spawn(cx, async move |cx| {
+                    wait.await;
+                    cx.update(|window, _| schedule(run, window)).ok();
+                })
+                .detach();
+        }
         let done = run.borrow_mut().frame(window, cx);
         if done {
             cx.quit();
@@ -155,6 +169,10 @@ fn schedule(run: Rc<RefCell<Run>>, window: &mut Window) {
 }
 
 impl Run {
+    fn rests(&self) -> bool {
+        !self.rested && self.frame == 0 && PHASES[self.phase].name.ends_with("nghỉ")
+    }
+
     fn frame(&mut self, window: &mut Window, cx: &mut App) -> bool {
         let now = (cycles(), Instant::now());
         if self.frame > 0 {

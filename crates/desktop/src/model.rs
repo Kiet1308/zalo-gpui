@@ -1,7 +1,10 @@
 //! Window-independent state. It outlives the window so the app can sit in the tray with almost nothing loaded.
 
-use crate::{images, text};
-use gpui::{App, Context, EventEmitter, RenderImage, SharedString, SystemNotification, Task};
+use crate::{
+    images, text,
+    update::{self, Release},
+};
+use gpui::{App, AppContext, Context, EventEmitter, RenderImage, SharedString, SystemNotification, Task};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -11,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zalo_core::{
-    Cmd, Contact, Conv, Engine, Event, Kind, Message, Status, Sticker, Thread,
+    Cmd, Contact, Conv, Engine, Event, Kind, Message, Request, Status, Sticker, Thread,
     engine::{Net, SyncState},
 };
 
@@ -85,7 +88,11 @@ pub enum ChatEvent {
         status: Status,
     },
     Typing(String),
-    Members(Vec<Contact>),
+    Members {
+        list: Vec<Contact>,
+        owner: u64,
+        deputies: Vec<u64>,
+    },
     Stickers(Vec<Sticker>),
 }
 
@@ -97,6 +104,9 @@ pub enum Changed {
     Transfers,
     /// Something arrived that deserves a sound and a flashing taskbar button.
     Alert,
+    /// A phone number was looked up.
+    FoundPhone,
+    Dialog(Dialog),
     Select(Thread),
     /// Keyboard commands, handled by the window.
     Dismiss,
@@ -146,6 +156,13 @@ fn runs(path: &Path) -> bool {
                           inf chm application appinstaller gadget iso img vhd vhdx library-ms search-ms ";
     let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     KINDS.contains(&format!(" {ext} "))
+}
+
+/// Windows within the window.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Dialog {
+    NewGroup,
+    AddFriend,
 }
 
 /// What was being written in a conversation and has not been sent.
@@ -201,6 +218,11 @@ pub struct Model {
     pub friends: Vec<Person>,
     pub groups: Vec<Person>,
     pub hits: Vec<Hit>,
+    /// People who want to be friends, then those we asked.
+    pub requests: Vec<Request>,
+    /// The phone number looked up last, and whose it is.
+    pub found: Option<(String, Option<Contact>)>,
+    pub update: Update,
     /// The message search `hits` belong to, and whether it is still running.
     query: String,
     pub searching: bool,
@@ -227,6 +249,15 @@ impl EventEmitter<Changed> for Model {}
 
 fn sort_key(c: &Conv) -> (bool, i64) {
     (!c.pinned, -c.last_ts)
+}
+
+/// A newer version of this program.
+#[derive(Clone, PartialEq)]
+pub enum Update {
+    None,
+    Found(Release),
+    Installing,
+    Ready,
 }
 
 /// Says who wrote the last message, where that is not obvious.
@@ -273,6 +304,9 @@ impl Model {
             friends: vec![],
             groups: vec![],
             hits: vec![],
+            requests: vec![],
+            found: None,
+            update: Update::None,
             query: String::new(),
             searching: false,
             saving: None,
@@ -302,6 +336,57 @@ impl Model {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             this.update(cx, |this, _| this.save_drafts()).ok();
         }));
+    }
+
+    /// Asks for a newer version. Quiet when there is none, or no way to know.
+    pub fn check_update(&mut self, cx: &mut Context<Self>) {
+        let check = cx.background_spawn(async { update::check() });
+        cx.spawn(async move |this, cx| {
+            let Some(r) = check.await else { return };
+            this.update(cx, |this, cx| {
+                if this.update == Update::None {
+                    this.notify_user(format!("Có bản mới {}, cập nhật trong phần cài đặt", r.tag), cx);
+                    this.update = Update::Found(r);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Update::Found(r) = self.update.clone() else { return };
+        self.update = Update::Installing;
+        cx.emit(Changed::App);
+        let release = r.clone();
+        let work = cx.background_spawn(async move { update::install(&release) });
+        cx.spawn(async move |this, cx| {
+            let done = work.await;
+            this.update(cx, |this, cx| {
+                match done {
+                    Ok(()) => this.update = Update::Ready,
+                    Err(e) => {
+                        this.update = Update::Found(r);
+                        this.notify_user(e, cx);
+                    }
+                }
+                cx.emit(Changed::App);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Answers or takes back a request.
+    pub fn settle_request(&mut self, id: u64, cmd: Cmd, cx: &mut Context<Self>) {
+        self.requests.retain(|r| r.who.id != id);
+        self.send(cmd);
+        cx.emit(Changed::Lists);
+    }
+
+    /// Requests waiting for our answer.
+    pub fn asked(&self) -> usize {
+        self.requests.iter().filter(|r| !r.sent).count()
     }
 
     /// Looks through the messages. An empty query clears the results.
@@ -569,6 +654,7 @@ impl Model {
                     match net {
                         // What failed without a connection gets another chance.
                         Net::Online => {
+                            self.send(Cmd::Requests);
                             self.stickers.retain(|_, url| url.is_some());
                             images::retry(cx);
                             cx.emit(Changed::Transfers);
@@ -617,7 +703,7 @@ impl Model {
             }
             Event::StickerUrl(id, url) => {
                 self.stickers.insert(id, Some(url));
-                cx.emit(Changed::App);
+                cx.emit(Changed::Transfers);
             }
             Event::Notice(text) => self.notify_user(text, cx),
             Event::Transfer { url, done, total } => {
@@ -663,8 +749,30 @@ impl Model {
             Event::Discarded { thread, cli } => self.chat(thread, ChatEvent::Discarded(cli), cx),
             Event::Receipt { thread, id, status } => self.chat(thread, ChatEvent::Receipt { id, status }, cx),
             Event::Typing { thread, name } => self.chat(thread, ChatEvent::Typing(name), cx),
-            Event::Members { group, list } => {
-                self.chat(Thread { kind: Kind::Group, id: group }, ChatEvent::Members(list), cx)
+            Event::Members { group, list, owner, deputies } => {
+                let t = Thread { kind: Kind::Group, id: group };
+                self.chat(t, ChatEvent::Members { list, owner, deputies }, cx)
+            }
+            Event::Requests(list) => {
+                self.requests = list;
+                self.lists_changed = true;
+            }
+            Event::Asked(who) => {
+                let body = "muốn kết bạn với bạn".to_owned();
+                if self.window_active {
+                    self.notify_user(format!("{} {body}", who.name), cx);
+                } else {
+                    self.notify_away("friend", &who.name, body, cx);
+                }
+            }
+            Event::FoundPhone(phone, who) => {
+                self.found = Some((phone, who));
+                cx.emit(Changed::FoundPhone);
+            }
+            Event::Opened(t) => self.select(t, cx),
+            Event::Closed(t) => {
+                let name = self.describe(t).0;
+                self.notify_user(format!("Bạn không còn trong nhóm {name}"), cx);
             }
             Event::Stickers(list) => {
                 if let Some(t) = self.open {

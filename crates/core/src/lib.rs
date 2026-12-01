@@ -8,6 +8,7 @@ pub mod http;
 pub mod log;
 pub mod login;
 pub mod model;
+pub mod social;
 pub mod socket;
 pub mod store;
 pub mod sync;
@@ -16,6 +17,7 @@ pub mod zproto;
 
 pub use engine::{Cmd, Engine, Event};
 pub use model::*;
+pub use social::{GroupChange, Request};
 
 #[derive(Debug)]
 pub enum Error {

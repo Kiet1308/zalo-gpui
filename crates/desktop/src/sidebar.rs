@@ -1,7 +1,7 @@
 use crate::{
     glide::Glide,
     images,
-    model::{Changed, Model},
+    model::{Changed, Dialog, Model, Update},
     settings::{self, Settings, ThemeChoice},
     text,
     theme::{Colors, appear, colors, icon},
@@ -17,7 +17,7 @@ use std::{
     collections::HashSet,
     time::{Duration, Instant},
 };
-use zalo_core::{Cmd, Contact, Kind, Thread};
+use zalo_core::{Cmd, Contact, Kind, Request, Thread};
 
 const ROW: f32 = 64.;
 
@@ -34,14 +34,15 @@ enum Item {
     Friend(usize),
     Group(usize),
     Hit(usize),
+    Request(usize),
 }
 
 pub struct Sidebar {
     model: Entity<Model>,
     pub search: Entity<InputState>,
     tab: Tab,
-    /// Second chip of the tab: unread only, or groups.
-    second: bool,
+    /// Which list of the tab: all or unread; friends, groups or requests.
+    chip: usize,
     query: String,
     /// Row the keyboard is on while searching.
     pick: usize,
@@ -104,7 +105,7 @@ impl Sidebar {
             model,
             search,
             tab: Tab::Chats,
-            second: false,
+            chip: 0,
             query: String::new(),
             pick: 0,
             items: vec![],
@@ -150,6 +151,7 @@ impl Sidebar {
             Item::Friend(i) => Some((m.friends.get(i)?.thread, 0)),
             Item::Group(i) => Some((m.groups.get(i)?.thread, 0)),
             Item::Hit(i) => m.hits.get(i).map(|h| (h.thread, h.id)),
+            Item::Request(i) => m.requests.get(i).map(|r| (direct(&r.who), 0)),
         }
     }
 
@@ -180,10 +182,11 @@ impl Sidebar {
                 Tab::Chats => {
                     // The open one stays, so the list does not move under the mouse when it is read.
                     let open = |i: &usize| m.open == Some(m.rows[*i].conv.thread);
-                    let wanted = |i: &usize| !self.second || m.rows[*i].conv.unread > 0 || open(i);
+                    let wanted = |i: &usize| self.chip == 0 || m.rows[*i].conv.unread > 0 || open(i);
                     self.items.extend((0..m.rows.len()).filter(wanted).map(Item::Conv));
                 }
-                Tab::People if self.second => self.items.extend((0..m.groups.len()).map(Item::Group)),
+                Tab::People if self.chip == 1 => self.items.extend((0..m.groups.len()).map(Item::Group)),
+                Tab::People if self.chip == 2 => self.items.extend((0..m.requests.len()).map(Item::Request)),
                 Tab::People => self.items.extend((0..m.friends.len()).map(Item::Friend)),
             }
         } else {
@@ -273,6 +276,10 @@ impl Sidebar {
                 .groups
                 .get(i)
                 .map(|p| View::plain(p.thread, &p.name, &p.avatar, format!("{} thành viên", p.extra), "Nhóm".into())),
+            Item::Request(i) => {
+                let Some(r) = m.requests.get(i).cloned() else { return div().into_any_element() };
+                return self.request(ix, r, &c, window, cx);
+            }
             Item::Hit(i) => m.hits.get(i).map(|h| {
                 let (_, avatar) = m.describe(h.thread);
                 let sub = h.preview.to_string();
@@ -429,7 +436,63 @@ impl Sidebar {
         Some(deferred(anchored().position(at).snap_to_window().child(appear("conv-menu", menu))).into_any_element())
     }
 
-    /// The two filters of the current tab.
+    /// Somebody who wants to be a friend, or whom we asked.
+    fn request(&self, ix: usize, r: Request, c: &Colors, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let (t, id) = (direct(&r.who), r.who.id);
+        let sub = match (r.sent, r.message.is_empty()) {
+            (true, _) => "Đang chờ họ đồng ý".to_owned(),
+            (false, true) => "Muốn kết bạn với bạn".into(),
+            (false, false) => r.message.replace('\n', " "),
+        };
+        let face = avatar(&r.who.avatar, &r.who.name, 44., c, window, cx);
+        let tool = |tag: &'static str, name: &'static str, color, answer: Option<bool>| {
+            div()
+                .id((tag, ix))
+                .size(px(32.))
+                .flex_none()
+                .rounded_full()
+                .bg(c.bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(c.selected))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    // Gone at once; the server's list follows.
+                    let cmd = answer.map_or(Cmd::UndoRequest(id), |yes| Cmd::AnswerRequest(id, yes));
+                    this.model.update(cx, |m, cx| m.settle_request(id, cmd, cx));
+                }))
+                .child(icon(name, 17., color))
+        };
+        let row = div()
+            .id(ix)
+            .size_full()
+            .px_2()
+            .rounded_lg()
+            .flex()
+            .items_center()
+            .gap_3()
+            .cursor_pointer()
+            .hover(|s| s.bg(c.hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.model.update(cx, |m, cx| m.select(t, cx))))
+            .child(face)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().text_size(px(14.)).child(r.who.name))
+                    .child(div().truncate().text_size(px(12.5)).text_color(c.muted).child(sub)),
+            )
+            .when(!r.sent, |d| d.child(tool("accept", "check", c.accent, Some(true))))
+            .child(match r.sent {
+                true => tool("undo", "close", c.muted, None),
+                false => tool("refuse", "close", c.muted, Some(false)),
+            });
+        div().w_full().h(px(ROW)).px_2().child(row).into_any_element()
+    }
+
+    /// The lists of the current tab.
     fn chips(&self, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let m = self.model.read(cx);
@@ -437,12 +500,16 @@ impl Sidebar {
             Tab::Chats => {
                 let unread = m.rows.iter().filter(|r| r.conv.unread > 0).count();
                 let second = if unread > 0 { format!("Chưa đọc ({unread})") } else { "Chưa đọc".into() };
-                ["Tất cả".to_owned(), second]
+                vec!["Tất cả".to_owned(), second]
             }
-            Tab::People => [format!("Bạn bè ({})", m.friends.len()), format!("Nhóm ({})", m.groups.len())],
+            Tab::People => {
+                let asked = m.asked();
+                let requests = if asked > 0 { format!("Lời mời ({asked})") } else { "Lời mời".into() };
+                vec![format!("Bạn bè ({})", m.friends.len()), format!("Nhóm ({})", m.groups.len()), requests]
+            }
         };
         let chips = labels.into_iter().enumerate().map(|(i, label)| {
-            let on = self.second == (i == 1);
+            let on = self.chip == i;
             div()
                 .id(("chip", i))
                 .px_3()
@@ -453,7 +520,7 @@ impl Sidebar {
                 .when(on, |d| d.bg(c.selected).text_color(c.accent).font_weight(FontWeight::MEDIUM))
                 .when(!on, |d| d.text_color(c.muted).hover(|s| s.bg(c.hover)))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.second = i == 1;
+                    this.chip = i;
                     this.rewind();
                     this.rebuild(cx);
                 }))
@@ -521,6 +588,7 @@ impl Sidebar {
                     cx.notify();
                 },
             )))
+            .children(self.update_row(cx))
             .child(
                 div()
                     .id("sync")
@@ -570,6 +638,53 @@ impl Sidebar {
         d
     }
 
+    fn top_button(&self, id: &'static str, name: &'static str, d: Dialog, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        div()
+            .id(id)
+            .size(px(34.))
+            .flex_none()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(|s| s.bg(c.hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.model.update(cx, |_, cx| cx.emit(Changed::Dialog(d)));
+            }))
+            .child(icon(name, 19., c.muted))
+            .into_any_element()
+    }
+
+    /// The newer version, and what has become of it.
+    fn update_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = colors(cx);
+        let (text, ready) = match &self.model.read(cx).update {
+            Update::None => return None,
+            Update::Found(r) => (format!("Cập nhật lên {}", r.tag), true),
+            Update::Installing => ("Đang tải bản mới…".to_owned(), false),
+            Update::Ready => ("Bản mới đã sẵn sàng, bấm để mở lại".to_owned(), true),
+        };
+        let row = div()
+            .id("update")
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_color(c.accent)
+            .when(ready, |d| d.cursor_pointer())
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.model.read(cx).update == Update::Ready {
+                    let open = this.model.read(cx).open;
+                    return crate::restart(open, cx);
+                }
+                this.model.update(cx, |m, cx| m.install_update(cx));
+            }))
+            .child(icon("down", 16., c.accent))
+            .child(text);
+        Some(row.into_any_element())
+    }
+
     fn rail_button(&self, id: &'static str, name: &'static str, tab: Tab, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
         let on = self.tab == tab;
@@ -585,13 +700,17 @@ impl Sidebar {
             .hover(|s| s.bg(c.rail_text.opacity(0.12)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.tab = tab;
-                this.second = false;
+                this.chip = 0;
                 this.confirm_exit = false;
                 this.show_settings = false;
                 this.rewind();
                 this.rebuild(cx);
             }))
+            .relative()
             .child(icon(name, 22., c.rail_text))
+            .when(tab == Tab::People && self.model.read(cx).asked() > 0, |d| {
+                d.child(div().absolute().top(px(8.)).right(px(8.)).size(px(9.)).rounded_full().bg(c.danger))
+            })
     }
 }
 
@@ -649,8 +768,9 @@ impl Render for Sidebar {
         let empty = match (searching, self.tab) {
             (true, _) if self.model.read(cx).searching => "Đang tìm…",
             (true, _) => "Không tìm thấy kết quả",
-            (false, Tab::Chats) if self.second => "Không có tin chưa đọc",
+            (false, Tab::Chats) if self.chip == 1 => "Không có tin chưa đọc",
             (false, Tab::Chats) => "Chưa có cuộc trò chuyện",
+            (false, Tab::People) if self.chip == 2 => "Không có lời mời kết bạn",
             (false, Tab::People) => "Danh bạ trống",
         };
         let confirm = self.confirm_exit;
@@ -705,26 +825,35 @@ impl Render for Sidebar {
                     .border_r_1()
                     .border_color(c.border)
                     .child(
-                        div().p_3().child(
-                            div()
-                                .h(px(34.))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .rounded_full()
-                                .bg(c.bg)
-                                .text_size(px(13.))
-                                .child(icon("search", 15., c.muted))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
-                                        .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
-                                        .child(Input::new(&self.search)),
-                                ),
-                        ),
+                        div()
+                            .p_3()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(34.))
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .rounded_full()
+                                    .bg(c.bg)
+                                    .text_size(px(13.))
+                                    .child(icon("search", 15., c.muted))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
+                                            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
+                                            .child(Input::new(&self.search)),
+                                    ),
+                            )
+                            .child(self.top_button("add-friend", "person-add", Dialog::AddFriend, cx))
+                            .child(self.top_button("new-group", "group-add", Dialog::NewGroup, cx)),
                     )
                     .children(strip)
                     .children(settings)

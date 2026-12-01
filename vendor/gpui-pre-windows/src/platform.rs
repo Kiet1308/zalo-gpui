@@ -46,6 +46,16 @@ static WAKE: (parking_lot::Mutex<bool>, parking_lot::Condvar) =
 /// How long the vsync thread sleeps at most. It also watches for lost devices and shown windows.
 const IDLE_SLEEP: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// Idle rounds after which the driver is asked to give back what it only keeps in case it is needed again.
+const TRIM_AFTER: u32 = 12;
+
+fn trim(device: &ID3D11Device) {
+    use windows::core::Interface as _;
+    if let Ok(device) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice3>() {
+        unsafe { device.Trim() };
+    }
+}
+
 /// zalo-gpui: which frames a window wants. Upstream repaints every window at every vsync, even minimised ones,
 /// which keeps the processor from resting.
 pub(crate) struct FrameDemand {
@@ -495,6 +505,8 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                // zalo-gpui: idle rounds in a row, for giving memory back once.
+                let mut rests = 0u32;
                 loop {
                     let idle = {
                         let Some(all_windows) = all_windows.upgrade() else {
@@ -508,9 +520,15 @@ impl WindowsPlatform {
                         if !*awake {
                             WAKE.1.wait_for(&mut awake, IDLE_SLEEP);
                         }
+                        rests = if *awake { 0 } else { rests + 1 };
                         *awake = false;
+                        drop(awake);
+                        if rests == TRIM_AFTER {
+                            trim(&directx_device.device);
+                        }
                         FrameRequestSource::LocalSchedule
                     } else {
+                        rests = 0;
                         vsync_provider.wait_for_vsync()
                     };
                     let signal_at = PlatformFrameSignal::capture(scheduler::Instant::now);

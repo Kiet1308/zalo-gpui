@@ -19,6 +19,10 @@ pub fn md5_hex(data: impl AsRef<[u8]>) -> String {
     hex::encode(Md5::digest(data))
 }
 
+pub fn sha256_hex(data: &[u8]) -> String {
+    hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data))
+}
+
 pub fn cbc_encrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     Ok(match key.len() {
         16 => cbc::Encryptor::<aes::Aes128>::new(key.into(), &IV.into()).encrypt_padded_vec_mut::<Pkcs7>(data),

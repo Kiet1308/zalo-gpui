@@ -17,6 +17,14 @@ pub struct Api {
     pub acc: std::sync::Arc<Account>,
 }
 
+pub struct Group {
+    pub contact: Contact,
+    pub members: Vec<u64>,
+    pub owner: u64,
+    /// May manage the group as well.
+    pub deputies: Vec<u64>,
+}
+
 /// Parts of one file on their way at the same time, as other clients do it.
 const CHUNKS: u64 = 3;
 
@@ -88,7 +96,7 @@ impl Api {
         crypto::encode_params(&self.acc.secret, &params.to_string())
     }
 
-    async fn get(&self, service: &str, path: &str, params: Option<Value>) -> Result<Value> {
+    pub(crate) async fn get(&self, service: &str, path: &str, params: Option<Value>) -> Result<Value> {
         let sealed = params.map(|p| self.seal(&p)).transpose()?;
         let mut query: Vec<_> = sealed.iter().map(|s| ("params", s.as_str())).collect();
         query.push(("nretry", "0"));
@@ -97,11 +105,19 @@ impl Api {
         self.finish(service, path, req).await
     }
 
-    async fn post(&self, service: &str, path: &str, params: Value) -> Result<Value> {
+    pub(crate) async fn post(&self, service: &str, path: &str, params: Value) -> Result<Value> {
         let url = self.client.url(&format!("{}{path}", self.base(service)?), &[("nretry", "0")])?;
         let form = [("params", self.seal(&params)?)];
         let req = self.client.http.post(url).timeout(Duration::from_secs(30)).form(&form);
         self.finish(service, path, req).await
+    }
+
+    /// For the few endpoints that want their parameters in the address.
+    pub(crate) async fn post_query(&self, service: &str, path: &str, params: Value) -> Result<Value> {
+        let sealed = self.seal(&params)?;
+        let query = [("params", sealed.as_str()), ("nretry", "0")];
+        let url = self.client.url(&format!("{}{path}", self.base(service)?), &query)?;
+        self.finish(service, path, self.client.http.post(url).timeout(Duration::from_secs(30))).await
     }
 
     async fn finish(&self, service: &str, path: &str, req: reqwest::RequestBuilder) -> Result<Value> {
@@ -166,7 +182,7 @@ impl Api {
     }
 
     /// Groups with their member ids.
-    pub async fn groups(&self, ids: &[u64]) -> Result<Vec<(Contact, Vec<u64>)>> {
+    pub async fn groups(&self, ids: &[u64]) -> Result<Vec<Group>> {
         let map: Map<String, Value> = ids.iter().map(|id| (id.to_string(), 0.into())).collect();
         let p = json!({ "gridVerMap": Value::Object(map).to_string() });
         let v = self.post("group", "/api/group/getmg-v2", p).await?;
@@ -183,9 +199,10 @@ impl Api {
                 // Entries look like "<uid>_<version>".
                 let members = g["memVerList"].as_array().into_iter().flatten();
                 let members = members.filter_map(|m| m.as_str()?.split('_').next()?.parse().ok()).collect();
-                (c, members)
+                let deputies = g["adminIds"].as_array().into_iter().flatten().map(id_of).collect();
+                Group { contact: c, members, owner: id_of(&g["creatorId"]), deputies }
             })
-            .filter(|(c, _)| c.id != 0)
+            .filter(|g| g.contact.id != 0)
             .collect())
     }
 
@@ -409,6 +426,22 @@ impl Api {
         let scope = if t.kind == Kind::Group { "group" } else { "message" };
         let path = format!("/api/{scope}/{}", up.endpoint);
         Ok(id_of(&self.post("file", &path, Value::Object(up.params)).await?["msgId"]))
+    }
+
+    /// Sends an uploaded recording as a voice message.
+    pub async fn send_voice(&self, t: Thread, cli: u64, url: &str, size: u64) -> Result<u64> {
+        let info = json!({ "voiceUrl": url, "m4aUrl": url, "fileSize": size });
+        let mut p = json!({ "ttl": 0, "zsource": -1, "msgType": 3, "clientId": cli.to_string(),
+            "msgInfo": info.to_string(), "imei": &*self.client.imei });
+        let path = if t.kind == Kind::Group {
+            p["grid"] = t.id.to_string().into();
+            p["visibility"] = 0.into();
+            "/api/group/forward"
+        } else {
+            p["toId"] = t.id.to_string().into();
+            "/api/message/forward"
+        };
+        Ok(id_of(&self.post("file", path, p).await?["msgId"]))
     }
 
     // ---- message actions ----

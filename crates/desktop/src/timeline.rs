@@ -1,6 +1,7 @@
 //! The message list. Its own cached view, so typing in the composer never lays it out again.
 
 use crate::{
+    audio::AudioHandle,
     glide::Glide,
     images,
     model::{ChatEvent, Model},
@@ -9,15 +10,17 @@ use crate::{
     theme::{Colors, colors, icon},
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FollowMode, FontWeight, HighlightStyle,
+    AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FollowMode, FontWeight, HighlightStyle,
     InteractiveText, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point,
-    ScrollEvent, SharedString, StyledText, Task, UnderlineStyle, Window, div, img, linear_color_stop, linear_gradient,
-    list, prelude::*, px, relative,
+    ScrollEvent, SharedString, StyledText, Task, UnderlineStyle, Window, canvas, div, img, linear_color_stop,
+    linear_gradient, list, prelude::*, px, relative,
 };
 use gpui_base::{Scrollbar, SelectableText};
 use std::{
+    cell::Cell,
     collections::HashMap,
     ops::Range,
+    rc::Rc,
     time::{Duration, Instant},
 };
 use zalo_core::{Body, Cmd, Kind, Message, Status, Thread, reaction_emoji};
@@ -25,13 +28,29 @@ use zalo_core::{Body, Cmd, Kind, Message, Status, Thread, reaction_emoji};
 /// Past this many loaded messages the oldest are dropped again while the user sits at the bottom.
 const KEEP: usize = 300;
 const PHOTO: f32 = 300.;
+/// Rows this far outside the view are laid out as well. More of it makes opening a chat slower.
+const AHEAD: f32 = 160.;
+/// Most that one frame scrolls: rows further away may not be measured yet, and count as having no height.
+const STEP: f32 = AHEAD - 10.;
 
 /// What the surrounding chat has to show on top.
 pub enum Ask {
-    Menu { at: Point<Pixels>, id: u64, cli: u64 },
-    Reply { id: u64, cli: u64 },
+    Menu {
+        at: Point<Pixels>,
+        id: u64,
+        cli: u64,
+    },
+    Reply {
+        id: u64,
+        cli: u64,
+    },
     Sync,
     View(String),
+    /// Who reacted to a message.
+    Reacts {
+        at: Point<Pixels>,
+        id: u64,
+    },
 }
 
 /// A message with everything a frame needs already worked out.
@@ -149,7 +168,7 @@ impl EventEmitter<Ask> for Timeline {}
 
 impl Timeline {
     pub fn new(model: Entity<Model>, thread: Thread, cx: &mut Context<Self>) -> Self {
-        let list = ListState::new(0, ListAlignment::Bottom, px(300.));
+        let list = ListState::new(0, ListAlignment::Bottom, px(AHEAD));
         list.set_follow_mode(FollowMode::Tail);
         let weak = cx.weak_entity();
         list.set_scroll_handler(move |e, _, cx| {
@@ -158,6 +177,9 @@ impl Timeline {
             }
         });
         let unread = model.read(cx).row(thread).map_or(0, |r| r.conv.unread);
+        // Only what is being played moves, and only while it does.
+        let audio = cx.global::<AudioHandle>().0.clone();
+        cx.observe(&audio, |_, _, cx| cx.notify()).detach();
         Self {
             model,
             thread,
@@ -409,7 +431,9 @@ impl Timeline {
                     }
                 }
             }
-            ChatEvent::Typing(_) | ChatEvent::Members(_) | ChatEvent::Stickers(_) | ChatEvent::Found { .. } => return,
+            ChatEvent::Typing(_) | ChatEvent::Members { .. } | ChatEvent::Stickers(_) | ChatEvent::Found { .. } => {
+                return;
+            }
         }
         cx.notify();
     }
@@ -462,7 +486,10 @@ impl Timeline {
         window.on_next_frame(move |window, cx| {
             this.update(cx, |this, cx| {
                 let Some(d) = this.glide.step(Instant::now()) else { return };
-                this.scroll(-d, cx);
+                let now = d.clamp(-STEP, STEP);
+                // The rest of a fast turn of the wheel follows in the next frames.
+                this.glide.put_back(d - now);
+                this.scroll(-now, cx);
                 this.tick(window, cx);
             })
             .ok();
@@ -471,8 +498,7 @@ impl Timeline {
 
     /// Positive moves towards newer messages.
     pub fn scroll(&mut self, by: f32, cx: &mut Context<Self>) {
-        // Rows further away than this may not be measured yet, and count as having no height.
-        let by = by.clamp(-280., 280.);
+        let by = by.clamp(-STEP, STEP);
         let at = self.list.scroll_px_offset_for_scrollbar();
         if by > 0. && !self.list.is_following_tail() {
             // The scrollbar's way ends at the last measured row, which after a jump is not the last one.
@@ -536,12 +562,16 @@ impl Timeline {
                 Status::Seen => icon("checks", 13., c.accent),
                 Status::Failed => icon("alert", 15., c.danger),
             };
-            let d = div().id(("status", ix)).child(mark);
             match failed {
-                Some((id, cli)) => d.cursor_pointer().on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
-                    cx.emit(Ask::Menu { at: e.position(), id, cli });
-                })),
-                None => d,
+                Some((id, cli)) => div()
+                    .id(("status", ix))
+                    .child(mark)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
+                        cx.emit(Ask::Menu { at: e.position(), id, cli });
+                    }))
+                    .into_any_element(),
+                None => mark.into_any_element(),
             }
         });
         let sender = (group && !mine && first && !it.name.is_empty()).then(|| {
@@ -576,6 +606,10 @@ impl Timeline {
         });
         let badge = it.reacts.clone().map(|text| {
             div()
+                .id(("reacts", ix))
+                .cursor_pointer()
+                .hover(|s| s.bg(c.hover))
+                .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| cx.emit(Ask::Reacts { at: e.position(), id })))
                 .mt(px(-4.))
                 .mx_2()
                 .px_2()
@@ -601,7 +635,6 @@ impl Timeline {
         });
         let last = ix + 1 == self.items.len();
         let bubble = div()
-            .max_w_full()
             .min_w_0()
             .flex()
             .flex_col()
@@ -618,13 +651,18 @@ impl Timeline {
             .children(sender)
             .children(quote)
             .map(|d| {
-                let body = self.body(ix, &c, window, cx);
                 if matches!(self.items[ix].m.body, Body::Text { .. }) {
                     // Short text keeps its time on the same line; long text wraps it below.
-                    let line = div().flex().flex_wrap().items_end().justify_end().gap_x_3();
-                    d.child(line.child(div().flex_grow(1.).min_w_0().max_w_full().child(body)).children(footer))
+                    let text = rich_text(ix, &self.items[ix], &c).flex_grow(1.).min_w_0().max_w_full();
+                    match footer {
+                        Some(f) => {
+                            let line = div().flex().flex_wrap().items_end().justify_end().gap_x_3();
+                            d.child(line.child(text).child(f))
+                        }
+                        None => d.child(text),
+                    }
                 } else {
-                    d.child(body).children(footer)
+                    d.child(self.body(ix, &c, window, cx)).children(footer)
                 }
             })
             .on_mouse_down(
@@ -678,48 +716,51 @@ impl Timeline {
                 .child(line())
         });
 
-        div()
-            .w_full()
-            .children(header)
-            .children(divider)
-            .child(
-                div()
-                    .id(("msg", ix))
-                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                        let now = if *over { Some(id) } else { this.hovered.filter(|h| *h != id) };
-                        if now != this.hovered {
-                            this.hovered = now;
-                            cx.notify();
-                        }
-                    }))
-                    .when(pointed, |d| d.bg(c.accent.opacity(0.14)))
-                    .px_4()
-                    .pt(px(if first { 10. } else { 2. }))
-                    .flex()
-                    .gap_2()
-                    .items_end()
-                    .when(mine, |d| d.justify_end())
-                    .children(face)
-                    .map(|d| {
-                        let column = div()
+        let row = {
+            div()
+                .id(("msg", ix))
+                .w_full()
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    let now = if *over { Some(id) } else { this.hovered.filter(|h| *h != id) };
+                    if now != this.hovered {
+                        this.hovered = now;
+                        cx.notify();
+                    }
+                }))
+                .when(pointed, |d| d.bg(c.accent.opacity(0.14)))
+                .px_4()
+                .pt(px(if first { 10. } else { 2. }))
+                .flex()
+                .gap_2()
+                .items_end()
+                .when(mine, |d| d.justify_end())
+                .children(face)
+                .map(|d| {
+                    // Only a badge needs a column to sit in.
+                    let column = match badge {
+                        Some(badge) => div()
                             .flex()
                             .flex_col()
                             .min_w_0()
                             .max_w(px(540.))
                             .map(|d| if mine { d.items_end() } else { d.items_start() })
-                            .child(bubble)
-                            .children(badge);
-                        if mine { d.children(actions).child(column) } else { d.child(column).children(actions) }
-                    }),
-            )
-            .when(last, |d| d.pb_3())
-            .into_any_element()
+                            .child(bubble.max_w_full())
+                            .child(badge),
+                        None => bubble.max_w(px(540.)),
+                    };
+                    if mine { d.children(actions).child(column) } else { d.child(column).children(actions) }
+                })
+        };
+        if header.is_none() && divider.is_none() && !last {
+            return row.into_any_element();
+        }
+        div().w_full().children(header).children(divider).child(row).when(last, |d| d.pb_3()).into_any_element()
     }
 
     fn body(&self, ix: usize, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let it = &self.items[ix];
         match &it.m.body {
-            Body::Text { .. } => rich_text(ix, it, c),
+            Body::Text { .. } => rich_text(ix, it, c).into_any_element(),
             Body::Photo { .. } if !it.album.is_empty() => self.album(ix, c, window, cx),
             Body::Photo { url, thumb, w, h, .. } => {
                 let full = if url.is_empty() { thumb.clone() } else { url.clone() };
@@ -760,10 +801,7 @@ impl Timeline {
                     .when_some(pic, |d, i| d.child(img(i).size_full().object_fit(ObjectFit::Contain)))
                     .into_any_element()
             }
-            Body::Voice { url } => card(("voice", ix), "mic", "Tin nhắn thoại".into(), "Nhấn để nghe".into(), c)
-                .children(self.bar(url, c, cx))
-                .on_click(self.download(url, format!("zalo-{}.m4a", it.m.id), true))
-                .into_any_element(),
+            Body::Voice { url, ms } => self.voice(ix, url, *ms, c, cx),
             Body::File { url, name, size } => {
                 let m = self.model.read(cx);
                 let (moving, saved) = (m.transfers.get(url), m.saved.get(url).cloned());
@@ -830,6 +868,88 @@ impl Timeline {
                 div().text_size(px(13.)).text_color(c.muted).italic().child(it.text.clone()).into_any_element()
             }
         }
+    }
+
+    fn voice(&self, ix: usize, url: &str, ms: u32, c: &Colors, cx: &mut Context<Self>) -> AnyElement {
+        let audio = cx.global::<AudioHandle>().0.clone();
+        let now = audio.read(cx).status(url);
+        let total = now.map_or(Duration::ZERO, |n| n.total).max(Duration::from_millis(ms as u64));
+        let at = now.map_or(Duration::ZERO, |n| n.at);
+        let part = if total.is_zero() { 0. } else { (at.as_secs_f32() / total.as_secs_f32()).min(1.) };
+        let time = match (now, total.is_zero()) {
+            (Some(n), _) if n.loading => "Đang tải…".to_owned(),
+            (Some(_), _) => format!("{} / {}", text::minutes(at), text::minutes(total)),
+            (None, true) => "Tin nhắn thoại".into(),
+            (None, false) => text::minutes(total),
+        };
+        let name = if now.is_some_and(|n| n.playing) { "pause" } else { "play" };
+        let (play, seek, rate) = (audio.clone(), audio.clone(), audio);
+        let (source, target) = (url.to_owned(), url.to_owned());
+        // Where the track ended up, to tell how far along a click is.
+        let place = Rc::new(Cell::new(Bounds::default()));
+        let seen = place.clone();
+        let track = div()
+            .id(("voice-track", ix))
+            .w(px(150.))
+            .relative()
+            .h(px(18.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .on_click(move |e: &ClickEvent, _, cx| {
+                let b: Bounds<Pixels> = place.get();
+                let part = (e.position().x - b.left()) / b.size.width;
+                seek.update(cx, |a, cx| a.seek(&target, part, cx));
+            })
+            .child(canvas(move |b, _, _| seen.set(b), |_, _, _, _| {}).absolute().size_full())
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.))
+                    .rounded_full()
+                    .bg(c.accent.opacity(0.22))
+                    .child(div().h_full().rounded_full().bg(c.accent).w(relative(part))),
+            );
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap_3()
+            .py_1()
+            .child(
+                div()
+                    .id(("voice", ix))
+                    .size(px(38.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(c.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.88))
+                    .on_click(move |_, _, cx| play.update(cx, |a, cx| a.toggle(&source, ms, cx)))
+                    .child(icon(name, 18., c.on_accent)),
+            )
+            .child(
+                div().flex().flex_col().child(track).child(div().text_size(px(11.5)).text_color(c.muted).child(time)),
+            )
+            .when_some(now, |d, n| {
+                d.child(
+                    div()
+                        .id(("voice-rate", ix))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_full()
+                        .bg(c.accent.opacity(0.16))
+                        .text_size(px(11.5))
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| rate.update(cx, |a, cx| a.next_rate(cx)))
+                        .child(format!("{}x", n.rate)),
+                )
+            })
+            .children(self.bar(url, c, cx))
+            .into_any_element()
     }
 
     fn album(&self, ix: usize, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -933,10 +1053,10 @@ fn open_link(url: &str, cx: &mut App) {
     }
 }
 
-fn rich_text(ix: usize, it: &Item, c: &Colors) -> AnyElement {
+fn rich_text(ix: usize, it: &Item, c: &Colors) -> gpui::Div {
     let base = div().text_size(px(14.)).line_height(relative(1.4));
     if it.links.is_empty() {
-        return base.child(SelectableText::new(("sel", ix), it.text.clone())).into_any_element();
+        return base.child(SelectableText::new(("sel", ix), it.text.clone()));
     }
     let style = HighlightStyle {
         color: Some(c.accent),
@@ -950,10 +1070,7 @@ fn rich_text(ix: usize, it: &Item, c: &Colors) -> AnyElement {
     let shown =
         SelectableText::new(("sel", ix), it.text.clone()).highlights(it.links.iter().map(|r| (r.clone(), style)));
     let taps = InteractiveText::new(("text", ix), StyledText::new(it.text.clone())).on_click(it.links.clone(), click);
-    base.relative()
-        .child(shown)
-        .child(div().absolute().inset_0().text_color(gpui::transparent_black()).child(taps))
-        .into_any_element()
+    base.relative().child(shown).child(div().absolute().inset_0().text_color(gpui::transparent_black()).child(taps))
 }
 
 fn card(

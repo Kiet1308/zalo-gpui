@@ -7001,7 +7001,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -7022,6 +7022,7 @@ dependencies = [
  "ruzstd",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-tungstenite",
  "url",
@@ -7031,7 +7032,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "chrono",
@@ -7043,6 +7044,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "zalo-core",
 ]

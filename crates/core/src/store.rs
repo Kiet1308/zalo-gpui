@@ -179,6 +179,22 @@ impl Store {
         Ok(())
     }
 
+    /// Puts a conversation without messages at the top of the list.
+    pub fn start(&self, t: Thread) -> Result<()> {
+        self.ensure_conv(t)?;
+        let sql = "UPDATE conv SET last_ts = MAX(last_ts, ?3), preview = IIF(preview = '', ?4, preview)
+             WHERE kind = ?1 AND id = ?2";
+        let key = params![t.kind as u8, t.id as i64, crate::now_ms() as i64, "Nhóm mới"];
+        self.0.execute(sql, key)?;
+        Ok(())
+    }
+
+    /// A group we are no longer in. What was said there stays readable.
+    pub fn forget_group(&self, id: u64) -> Result<()> {
+        self.0.execute("UPDATE contact SET friend = 0 WHERE kind = 1 AND id = ?", [id as i64])?;
+        Ok(())
+    }
+
     pub fn read(&self, t: Thread) -> Result<()> {
         self.0.execute("UPDATE conv SET unread = 0 WHERE kind = ? AND id = ?", params![t.kind as u8, t.id as i64])?;
         Ok(())
@@ -228,7 +244,8 @@ impl Store {
                 body,
                 m.msg_type
             ];
-            let sql = "UPDATE msg SET id = ?4, status = MAX(status % 4, ?5), ts = ?6, body = ?7, type = ?8
+            let sql = "UPDATE msg SET id = ?4, status = MAX(status % 4, ?5), ts = ?6, type = ?8,
+                 body = IIF(?7 ->> 't' = 'Voice' AND ?7 ->> 'ms' = 0, json_set(?7, '$.ms', COALESCE(body ->> 'ms', 0)), ?7)
                  WHERE kind = ?1 AND conv = ?2 AND cli = ?3 AND id = 0";
             match self.0.prepare_cached(sql)?.execute(key) {
                 Ok(0) => {}
@@ -660,6 +677,20 @@ mod tests {
         s.set("other", "C:/b.png").unwrap();
         assert_eq!(s.own_file("local:5"), Some("C:/a.png".into()));
         assert_eq!((s.own_file("other"), s.own_file("local:6")), (None, None));
+    }
+
+    /// The server does not repeat how long our own recording is.
+    #[test]
+    fn a_recording_keeps_its_length() {
+        let s = store();
+        let voice = |url: &str, ms| Body::Voice { url: url.into(), ms };
+        let mut pending = msg(0, 777, 100, "");
+        pending.body = voice("local:1", 2500);
+        s.put_msg(T, &pending, false).unwrap();
+        let mut echo = msg(9, 777, 101, "");
+        echo.body = voice("https://x.dlfl.vn/a", 0);
+        s.put_msg(T, &echo, false).unwrap();
+        assert_eq!(s.msg(T, 9).unwrap().unwrap().body, voice("https://x.dlfl.vn/a", 2500));
     }
 
     #[test]

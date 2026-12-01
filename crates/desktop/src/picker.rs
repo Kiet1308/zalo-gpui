@@ -1,4 +1,4 @@
-//! Picks the conversations a message is forwarded to.
+//! Picks people and groups: whom to forward to, who joins a group.
 
 use crate::{
     model::Model,
@@ -17,18 +17,30 @@ use gpui_base::{
 use std::collections::HashSet;
 use zalo_core::Thread;
 
-/// More at once looks like spam to Zalo.
-const MOST: usize = 10;
-
 pub enum Done {
-    Send(Vec<Thread>),
+    /// Who was picked, and the name given.
+    Pick(Vec<Thread>, String),
     Cancel,
 }
 
-pub struct Forward {
+/// What a picker is for.
+pub struct Purpose {
+    pub title: &'static str,
+    pub action: &'static str,
+    /// Shown under the title.
+    pub about: String,
+    pub least: usize,
+    pub most: usize,
+    /// Friends only, without these.
+    pub friends: Option<HashSet<Thread>>,
+    /// Asks for a name as well.
+    pub named: bool,
+}
+
+pub struct Picker {
     model: Entity<Model>,
-    /// What is being forwarded, in short.
-    what: String,
+    purpose: Purpose,
+    name: Entity<InputState>,
     query: Entity<InputState>,
     items: Vec<Thread>,
     picked: Vec<Thread>,
@@ -36,11 +48,18 @@ pub struct Forward {
     _sub: Subscription,
 }
 
-impl EventEmitter<Done> for Forward {}
+impl EventEmitter<Done> for Picker {}
 
-impl Forward {
-    pub fn new(model: Entity<Model>, what: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Tìm người hoặc nhóm"));
+impl Picker {
+    pub fn new(model: Entity<Model>, purpose: Purpose, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Tên nhóm"));
+        let query = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if purpose.friends.is_some() {
+                "Tìm bạn bè"
+            } else {
+                "Tìm người hoặc nhóm"
+            })
+        });
         query.update(cx, |q, cx| q.focus(window, cx));
         let sub = cx.subscribe(&query, |this, _, e: &InputEvent, cx| match e {
             InputEvent::Change => {
@@ -50,7 +69,7 @@ impl Forward {
             // Enter takes the first match, so a name and two presses are enough.
             InputEvent::PressEnter { .. } => {
                 if this.query.read(cx).value().trim().is_empty() && !this.picked.is_empty() {
-                    cx.emit(Done::Send(this.picked.clone()));
+                    this.done(cx);
                 } else if let Some(t) = this.items.first().copied() {
                     this.toggle(t, cx);
                 }
@@ -58,21 +77,27 @@ impl Forward {
             _ => {}
         });
         let scroll = UniformListScrollHandle::new();
-        let mut this = Self { model, what, query, items: vec![], picked: vec![], scroll, _sub: sub };
+        let mut this = Self { model, purpose, name, query, items: vec![], picked: vec![], scroll, _sub: sub };
         this.rebuild(cx);
         this
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let query = text::fold(self.query.read(cx).value().trim());
-        self.items = candidates(self.model.read(cx), &query);
+        self.items = candidates(self.model.read(cx), &query, self.purpose.friends.as_ref());
         cx.notify();
+    }
+
+    fn done(&self, cx: &mut Context<Self>) {
+        if self.picked.len() >= self.purpose.least {
+            cx.emit(Done::Pick(self.picked.clone(), self.name.read(cx).value().trim().to_owned()));
+        }
     }
 
     fn toggle(&mut self, t: Thread, cx: &mut Context<Self>) {
         match self.picked.iter().position(|p| *p == t) {
             Some(i) => drop(self.picked.remove(i)),
-            None if self.picked.len() < MOST => self.picked.push(t),
+            None if self.picked.len() < self.purpose.most => self.picked.push(t),
             None => {}
         }
         cx.notify();
@@ -104,14 +129,18 @@ impl Forward {
 }
 
 /// Conversations first, then friends and groups without one. `query` is folded.
-fn candidates(m: &Model, query: &str) -> Vec<Thread> {
+fn candidates(m: &Model, query: &str, friends: Option<&HashSet<Thread>>) -> Vec<Thread> {
+    if let Some(without) = friends {
+        let list = m.friends.iter().filter(|p| p.key.contains(query) && !without.contains(&p.thread));
+        return list.map(|p| p.thread).collect();
+    }
     let rows = m.rows.iter().map(|r| (r.conv.thread, r.key.as_str()));
     let people = m.friends.iter().chain(&m.groups).map(|p| (p.thread, p.key.as_str()));
     let mut seen = HashSet::new();
     rows.chain(people).filter(|(t, key)| key.contains(query) && seen.insert(*t)).map(|(t, _)| t).collect()
 }
 
-impl Render for Forward {
+impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
         let n = self.picked.len();
@@ -119,7 +148,9 @@ impl Render for Forward {
             let m = self.model.read(cx);
             self.picked.iter().map(|t| m.describe(*t).0.to_string()).collect::<Vec<_>>().join(", ")
         };
-        let chosen = if n == 0 { format!("Chọn tối đa {MOST} nơi") } else { names(cx) };
+        let most = self.purpose.most;
+        let chosen = if n == 0 { format!("Chọn tối đa {most}") } else { names(cx) };
+        let enough = n >= self.purpose.least;
         let button =
             |id: &'static str| div().id(id).px_4().py(px(7.)).rounded_lg().cursor_pointer().hover(|s| s.opacity(0.88));
         let card = div()
@@ -139,8 +170,14 @@ impl Render for Forward {
             .text_size(px(13.5))
             .text_color(c.text)
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Chuyển tiếp"))
-            .child(div().truncate().text_color(c.muted).child(self.what.clone()))
+            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(self.purpose.title))
+            .when(!self.purpose.about.is_empty(), |d| {
+                d.child(div().truncate().text_color(c.muted).child(self.purpose.about.clone()))
+            })
+            .when(self.purpose.named, |d| {
+                let field = div().h(px(34.)).px_3().flex().items_center().rounded_full().bg(c.bg);
+                d.child(field.child(Input::new(&self.name)))
+            })
             .child(div().h(px(34.)).px_3().flex().items_center().rounded_full().bg(c.bg).child(Input::new(&self.query)))
             .child(
                 div()
@@ -176,13 +213,13 @@ impl Render for Forward {
                         button("forward-yes")
                             .bg(c.accent)
                             .text_color(c.on_accent)
-                            .when(n == 0, |d| d.opacity(0.5))
-                            .child(if n > 1 { format!("Gửi ({n})") } else { "Gửi".into() })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.picked.is_empty() {
-                                    cx.emit(Done::Send(this.picked.clone()));
-                                }
-                            })),
+                            .when(!enough, |d| d.opacity(0.5))
+                            .child(if n > 1 {
+                                format!("{} ({n})", self.purpose.action)
+                            } else {
+                                self.purpose.action.into()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.done(cx))),
                     ),
             );
         div()
