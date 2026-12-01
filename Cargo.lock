@@ -7001,7 +7001,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -7034,7 +7034,7 @@ dependencies = [
 
 [[package]]
 name = "zalo-desktop"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "async-channel",
  "chrono",

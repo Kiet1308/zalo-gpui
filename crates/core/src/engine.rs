@@ -625,7 +625,7 @@ async fn resume(cx: Shared, session: Session) {
     cx.session.borrow_mut().push(h.abort_handle());
     loop {
         sockets(&cx).await;
-        // Taken over by another session and wanted back: that session may have ended this one.
+        // Another session may have ended this one.
         if !sign_in(&cx, &session).await {
             return;
         }
@@ -657,7 +657,8 @@ async fn sign_in(cx: &Shared, session: &Session) -> bool {
     }
 }
 
-/// Keeps the connection up. Returns when another session took over and the user wants it back.
+/// Keeps the connection up. Returns when another session took over and the user wants it back, or when a minute of
+/// trying was for nothing: perhaps the session has ended, which only signing in tells.
 async fn sockets(cx: &Shared) {
     let Some(api) = cx.api() else { return };
     if cx.store.get("replaced").as_deref() == Some("1") {
@@ -692,6 +693,9 @@ async fn sockets(cx: &Shared) {
         cx.emit(Event::Net(Net::Connecting));
         let wait = Duration::from_secs(1 << attempt.min(5));
         attempt += 1;
+        if attempt > 6 {
+            return;
+        }
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = cx.reconnect.notified() => {}
