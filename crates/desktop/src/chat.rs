@@ -1,15 +1,15 @@
 use crate::{
     images,
-    model::{Changed, ChatEvent, Model},
+    model::{Changed, ChatEvent, Draft, Kept, Model},
     sidebar::{avatar, direct},
     text,
     theme::{appear, colors, icon},
     timeline::{Ask, Timeline},
 };
 use gpui::{
-    AnyElement, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FontWeight, ObjectFit,
-    PathPromptOptions, Pixels, Point, StyleRefinement, Subscription, Task, Window, anchored, deferred, div, img,
-    prelude::*, px, relative,
+    AnyElement, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FontWeight, MouseButton,
+    ObjectFit, PathPromptOptions, Pixels, Point, SharedString, StyleRefinement, Subscription, Task, Window, anchored,
+    deferred, div, img, prelude::*, px, relative,
 };
 use gpui_base::input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState};
 use std::{
@@ -24,6 +24,70 @@ const EMOJI: [&str; 48] = [
     "☕", "🍻", "🌹", "🌞", "🌙", "⚽", "🚗", "✅", "❌", "💯",
 ];
 
+/// From here on a text file is offered, and past the second one Enter turns the text into it.
+/// The server does not announce its own limit, so plain text always stays possible.
+const OFFER: usize = 600;
+const LONG: usize = 2000;
+
+enum Attach {
+    File(PathBuf, u64),
+    /// Text that goes out as a file, under an editable name.
+    Text {
+        text: SharedString,
+        length: usize,
+        lines: usize,
+        name: Entity<InputState>,
+        _sub: Subscription,
+    },
+    /// A pasted picture being converted.
+    Busy(u64),
+}
+
+impl Attach {
+    fn file(path: PathBuf) -> Option<Self> {
+        let size = std::fs::metadata(&path).ok().filter(|m| m.is_file())?.len();
+        Some(Attach::File(path, size))
+    }
+
+    fn text(text: SharedString, name: SharedString, window: &mut Window, cx: &mut Context<Chat>) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("message.txt").default_value(name));
+        let _sub = cx.subscribe_in(&name, window, |this, name, e: &InputEvent, window, cx| match e {
+            InputEvent::PressEnter { .. } => this.send(window, cx),
+            // A name typed without an extension gets `.txt`, so the whole name can be replaced.
+            InputEvent::Focus => name.update(cx, |n, cx| n.set_selected_range(0..n.value().len(), cx)),
+            InputEvent::Change => this.keep(cx),
+            _ => {}
+        });
+        Attach::Text { length: text::length(&text), lines: text.lines().count(), text, name, _sub }
+    }
+}
+
+fn temp() -> PathBuf {
+    std::env::temp_dir().join("zalo-gpui")
+}
+
+/// Drops old pasted pictures and text files. Until then a failed send can be repeated.
+pub fn clean_temp() {
+    let Ok(entries) = std::fs::read_dir(temp()) else { return };
+    for e in entries.flatten() {
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if old.is_some_and(|age| age > Duration::from_secs(7 * 86_400)) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Writes one file into a folder of its own, so the name can be anything.
+fn write_temp(name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = temp().join(format!("{}-{}-{n}", zalo_core::now_ms(), std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    std::fs::write(&path, bytes)?;
+    Ok(path)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Panel {
     Emoji,
@@ -37,7 +101,11 @@ pub struct Chat {
     pub input: Entity<TextareaState>,
     sticker_query: Entity<InputState>,
     stickers: Vec<Sticker>,
-    files: Vec<PathBuf>,
+    files: Vec<Attach>,
+    /// Enter was pressed while a picture was still being converted.
+    send_when_ready: bool,
+    /// The user chose plain text for the long text now in the composer.
+    plain: bool,
     reply: Option<Message>,
     menu: Option<(Point<Pixels>, u64, u64)>,
     panel: Option<Panel>,
@@ -55,7 +123,7 @@ pub struct Chat {
 impl Chat {
     pub fn new(model: Entity<Model>, thread: Thread, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| {
-            let draft = model.read(cx).drafts.get(&thread).cloned().unwrap_or_default();
+            let draft = model.read(cx).drafts.get(&thread).map(|d| d.text.clone()).unwrap_or_default();
             TextareaState::new(window, cx)
                 .default_value(draft)
                 .auto_grow(1, 7)
@@ -74,7 +142,7 @@ impl Chat {
                     Ask::Sync => this.model.update(cx, |m, cx| m.start_sync(cx)),
                     Ask::Reply { id, cli } => {
                         this.reply = this.timeline.read(cx).message(*id, *cli).cloned();
-                        this.input.update(cx, |i, cx| i.focus(window, cx));
+                        this.focus(window, cx);
                     }
                 }
                 cx.notify();
@@ -105,6 +173,12 @@ impl Chat {
         if thread.kind == Kind::Group {
             model.read(cx).send(Cmd::Members(thread.id));
         }
+        let kept = model.read(cx).drafts.get(&thread).map(|d| d.files.clone()).unwrap_or_default();
+        let files = kept.into_iter().filter_map(|k| match k {
+            Kept::File(path) => Attach::file(path),
+            Kept::Text { name, text } => Some(Attach::text(text, name, window, cx)),
+        });
+        let files = files.collect();
         Self {
             model,
             thread,
@@ -112,7 +186,9 @@ impl Chat {
             input,
             sticker_query,
             stickers: vec![],
-            files: vec![],
+            files,
+            send_when_ready: false,
+            plain: false,
             reply: None,
             menu: None,
             panel: None,
@@ -209,9 +285,15 @@ impl Chat {
 
     fn typed(&mut self, cx: &mut Context<Self>) {
         let value = self.input.read(cx).value();
-        self.model.update(cx, |m, _| {
-            if value.trim().is_empty() { m.drafts.remove(&self.thread) } else { m.drafts.insert(self.thread, value) }
-        });
+        let length = text::length(&value);
+        if length == 0 {
+            self.plain = false;
+        }
+        // The length bar follows every key once the text is long.
+        if length + 40 >= OFFER {
+            cx.notify();
+        }
+        self.keep(cx);
         let before = self.suggest.len();
         self.find_mention(cx);
         if before + self.suggest.len() > 0 {
@@ -229,64 +311,207 @@ impl Chat {
             return self.accept_mention(&name, window, cx);
         }
         let text = self.input.read(cx).value().trim().to_owned();
-        if !self.files.is_empty() {
-            let files = std::mem::take(&mut self.files);
-            self.cmd(Cmd::SendFiles(self.thread, files), cx);
+        if text::length(&text) > LONG && !self.plain {
+            return self.text_to_file(window, cx);
+        }
+        if self.files.iter().any(|f| matches!(f, Attach::Busy(_))) {
+            self.send_when_ready = true;
+            return;
+        }
+        let mut paths = vec![];
+        for f in &self.files {
+            match f {
+                Attach::File(p, _) => paths.push(p.clone()),
+                Attach::Text { text, name, .. } => {
+                    let name = text::file_name(&name.read(cx).value());
+                    match write_temp(&name, text.as_bytes()) {
+                        Ok(p) => paths.push(p),
+                        Err(e) => return self.complain(format!("Không tạo được tệp {name}: {e}"), cx),
+                    }
+                }
+                Attach::Busy(_) => {}
+            }
+        }
+        self.files.clear();
+        if !paths.is_empty() {
+            self.cmd(Cmd::SendFiles(self.thread, paths), cx);
         }
         if !text.is_empty() {
             let names: Vec<_> = self.members.iter().map(|m| (m.id, m.name.clone())).collect();
             let mentions = text::mentions(&text, &names);
             let quote = self.reply.take().map(|m| m.id);
             self.cmd(Cmd::SendText { thread: self.thread, text, quote, mentions }, cx);
-            self.input.update(cx, |i, cx| i.set_value("", window, cx));
-            self.model.update(cx, |m, _| m.drafts.remove(&self.thread));
+            self.clear_input(window, cx);
         }
+        self.keep(cx);
+        // The caret may be in the name of a file that is gone now.
+        self.focus(window, cx);
         self.timeline.update(cx, |t, cx| t.follow_end(cx));
         cx.notify();
     }
 
-    fn add_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        self.files.extend(paths.iter().filter(|p| p.is_file()).cloned());
+    fn complain(&self, text: String, cx: &mut Context<Self>) {
+        self.model.update(cx, |m, cx| m.notify_user(text, cx));
+    }
+
+    /// Puts the caret back where messages are written.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |i, cx| i.focus(window, cx));
+    }
+
+    fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.plain = false;
+        self.input.update(cx, |i, cx| {
+            i.set_value("", window, cx);
+            i.focus(window, cx);
+        });
+    }
+
+    /// Remembers what is being written, for when this conversation is opened again.
+    fn keep(&self, cx: &mut Context<Self>) {
+        let files = self.files.iter().filter_map(|f| match f {
+            Attach::File(p, _) => Some(Kept::File(p.clone())),
+            Attach::Text { text, name, .. } => Some(Kept::Text { name: name.read(cx).value(), text: text.clone() }),
+            Attach::Busy(_) => None,
+        });
+        let draft = Draft { files: files.collect(), text: self.input.read(cx).value() };
+        self.model.update(cx, |m, _| m.keep_draft(self.thread, draft));
+    }
+
+    // ---- attachments ----
+
+    /// Moves what is in the composer into a text file.
+    fn text_to_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value();
+        if !text.trim().is_empty() {
+            self.clear_input(window, cx);
+            self.attach_text(text, window, cx);
+        }
+    }
+
+    fn attach_text(&mut self, text: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let others = self.files.iter().filter(|f| matches!(f, Attach::Text { .. })).count();
+        let default = if others == 0 { "message.txt".to_owned() } else { format!("message-{}.txt", others + 1) };
+        self.files.push(Attach::text(text, default.into(), window, cx));
+        self.keep(cx);
         cx.notify();
     }
 
-    fn pick_files(&mut self, cx: &mut Context<Self>) {
+    /// Puts a text file back into the composer, to go out as a message.
+    fn file_to_text(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.files.get(i), Some(Attach::Text { .. })) {
+            return;
+        }
+        let Attach::Text { text, .. } = self.files.remove(i) else { return };
+        self.plain = true;
+        let before = self.input.read(cx).value();
+        let joined: SharedString = if before.trim().is_empty() { text } else { format!("{before}\n{text}").into() };
+        self.input.update(cx, |i, cx| {
+            i.set_value(joined.clone(), window, cx);
+            i.set_selected_range(joined.len()..joined.len(), cx);
+            i.focus(window, cx);
+        });
+        self.keep(cx);
+        cx.notify();
+    }
+
+    fn add_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        self.files.extend(paths.iter().cloned().filter_map(Attach::file));
+        self.keep(cx);
+        cx.notify();
+    }
+
+    fn pick_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx =
             cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: true, prompt: None });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                this.update(cx, |this, cx| this.add_files(&paths, cx)).ok();
+                this.update_in(cx, |this, window, cx| {
+                    this.add_files(&paths, cx);
+                    this.focus(window, cx);
+                })
+                .ok();
             }
         })
         .detach();
     }
 
-    /// Pasted pictures and files become attachments; plain text goes to the input as usual.
-    fn paste(&mut self, _: &Paste, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else { return };
-        let mut taken = false;
-        for entry in item.entries() {
-            match entry {
-                ClipboardEntry::Image(image) => {
-                    let ext = image.format.mime_type().rsplit('/').next().unwrap_or("png").to_owned();
-                    let name = format!("zalo-{}.{ext}", zalo_core::now_ms());
-                    let path = std::env::temp_dir().join(name);
-                    match std::fs::write(&path, &image.bytes) {
-                        Ok(()) => self.add_files(&[path], cx),
-                        Err(e) => self.model.update(cx, |m, cx| m.notify_user(format!("Không dán được ảnh: {e}"), cx)),
-                    }
-                    taken = true;
-                }
-                ClipboardEntry::ExternalPaths(p) => {
-                    self.add_files(p.paths(), cx);
-                    taken = true;
-                }
-                ClipboardEntry::String(_) => {}
-            }
-        }
-        if taken {
+    fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if cx.read_from_clipboard().is_some_and(|item| self.attach_clipboard(item, window, cx)) {
             cx.stop_propagation();
         }
+    }
+
+    /// Pictures, files and long text become attachments; returns false for text that belongs in the input.
+    fn attach_clipboard(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let mut taken = false;
+        for entry in item.entries() {
+            if let ClipboardEntry::ExternalPaths(p) = entry {
+                self.add_files(p.paths(), cx);
+                taken = true;
+            }
+        }
+        // Spreadsheets and the like offer their text as a picture too; the text is what was meant.
+        let text = item.text().filter(|t| !t.trim().is_empty());
+        if !taken {
+            match text {
+                Some(t) if text::length(&t) > LONG => {
+                    self.attach_text(t.into(), window, cx);
+                    taken = true;
+                }
+                Some(_) => {}
+                None => {
+                    for entry in item.into_entries() {
+                        if let ClipboardEntry::Image(image) = entry {
+                            self.paste_picture(image, window, cx);
+                            taken = true;
+                        }
+                    }
+                }
+            }
+        }
+        taken
+    }
+
+    fn paste_picture(&mut self, image: gpui::Image, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::ImageFormat::*;
+        let tag = zalo_core::now_ms() + self.files.len() as u64;
+        self.files.push(Attach::Busy(tag));
+        cx.notify();
+        let written = cx.background_spawn(async move {
+            let (ext, bytes) = match image.format {
+                Png => ("png", image.bytes),
+                Jpeg => ("jpg", image.bytes),
+                Webp => ("webp", image.bytes),
+                Gif => ("gif", image.bytes),
+                // Screenshots arrive as a bitmap, which Zalo would deliver as a document.
+                _ => ("png", images::to_png(&image.bytes)?),
+            };
+            write_temp(&format!("anh-{tag}.{ext}"), &bytes).ok()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let file = written.await.and_then(Attach::file);
+            this.update_in(cx, |this, window, cx| {
+                // Removed by the user in the meantime.
+                let Some(i) = this.files.iter().position(|f| matches!(f, Attach::Busy(t) if *t == tag)) else { return };
+                match file {
+                    Some(f) => this.files[i] = f,
+                    None => {
+                        this.files.remove(i);
+                        this.send_when_ready = false;
+                        this.complain("Không đọc được ảnh trong bộ nhớ tạm".into(), cx);
+                    }
+                }
+                this.keep(cx);
+                let busy = this.files.iter().any(|f| matches!(f, Attach::Busy(_)));
+                if !busy && std::mem::take(&mut this.send_when_ready) {
+                    this.send(window, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     // ---- rendering ----
@@ -395,7 +620,7 @@ impl Chat {
             let target = m.clone();
             entries.push(self.entry("reply", "Trả lời", cx, move |this, window, cx| {
                 this.reply = Some(target.clone());
-                this.input.update(cx, |i, cx| i.focus(window, cx));
+                this.focus(window, cx);
             }));
         }
         if let Some(text) = copy {
@@ -467,7 +692,9 @@ impl Chat {
     fn composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let panel = self.panel;
-        let ready = !self.files.is_empty() || !self.input.read(cx).value().trim().is_empty();
+        let value = self.input.read(cx).value();
+        let ready = !self.files.is_empty() || !value.trim().is_empty();
+        let length = text::length(&value);
         let toggle = |p: Panel| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.panel = if this.panel == Some(p) { None } else { Some(p) };
@@ -477,36 +704,7 @@ impl Chat {
                 cx.notify();
             }
         };
-        let paths = self.files.clone();
-        let files = paths.iter().enumerate().map(|(i, p)| {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            let pic = images::get_file(p, 44., window, cx);
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .p_1()
-                .pr_2()
-                .rounded_lg()
-                .bg(c.bg)
-                .text_size(px(12.))
-                .map(|d| match pic {
-                    Some(i) => d.child(img(i).size(px(44.)).rounded_md().object_fit(ObjectFit::Cover)),
-                    None => d.child(div().p_2().child(icon("file", 20., c.muted))),
-                })
-                .child(name)
-                .child(
-                    div()
-                        .id(("drop-file", i))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.files.remove(i);
-                            cx.notify();
-                        }))
-                        .child(icon("close", 14., c.muted)),
-                )
-        });
-        let files: Vec<_> = files.collect();
+        let files = self.strip(window, cx);
         div()
             .flex_none()
             .bg(c.panel)
@@ -540,7 +738,12 @@ impl Chat {
                         })),
                 )
             })
-            .when(!files.is_empty(), |d| d.child(div().flex().flex_wrap().gap_2().children(files)))
+            .when(!files.is_empty(), |d| {
+                d.child(
+                    div().id("strip").max_h(px(168.)).overflow_y_scroll().flex().flex_wrap().gap_2().children(files),
+                )
+            })
+            .when(length >= OFFER, |d| d.child(self.long_text_bar(length, cx)))
             .when(!self.suggest.is_empty(), |d| d.child(self.mention_panel(cx)))
             .when(panel == Some(Panel::Emoji), |d| d.child(self.emoji_panel(cx)))
             .when(panel == Some(Panel::Stickers), |d| d.child(self.sticker_panel(window, cx)))
@@ -557,7 +760,7 @@ impl Chat {
                         toggle(Panel::Stickers),
                     ))
                     .child(self.button("emoji", "smile", panel == Some(Panel::Emoji), cx, toggle(Panel::Emoji)))
-                    .child(self.button("attach", "clip", false, cx, |this, _, _, cx| this.pick_files(cx)))
+                    .child(self.button("attach", "clip", false, cx, |this, _, window, cx| this.pick_files(window, cx)))
                     .child(
                         div()
                             .flex_1()
@@ -571,6 +774,132 @@ impl Chat {
                             .child(Textarea::new(&self.input)),
                     )
                     .child(self.button("send", "send", ready, cx, |this, _, window, cx| this.send(window, cx))),
+            )
+            .into_any_element()
+    }
+
+    /// What will be sent along: pictures as tiles, the rest as cards.
+    fn strip(&self, window: &Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let c = colors(cx);
+        let mut out = vec![];
+        for (i, f) in self.files.iter().enumerate() {
+            let remove = div()
+                .id(("drop-file", i))
+                .size(px(20.))
+                .flex_none()
+                .rounded_full()
+                .bg(c.shade)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.files.remove(i);
+                    this.keep(cx);
+                    this.focus(window, cx);
+                    cx.notify();
+                }))
+                .child(icon("close", 12., gpui::white()));
+            let card =
+                || div().h(px(72.)).px_3().rounded_lg().bg(c.bg).flex().items_center().gap_3().text_size(px(12.5));
+            let el = match f {
+                Attach::Busy(_) => card().child("Đang xử lý ảnh…").child(remove).into_any_element(),
+                Attach::File(p, size) => match images::get_file(p, 72., window, cx) {
+                    Some(pic) => div()
+                        .relative()
+                        .size(px(72.))
+                        .child(img(pic).size_full().rounded_lg().object_fit(ObjectFit::Cover))
+                        .child(div().absolute().top(px(4.)).right(px(4.)).child(remove))
+                        .into_any_element(),
+                    None => {
+                        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        card()
+                            .child(icon("file", 24., c.accent))
+                            .child(
+                                div()
+                                    .max_w(px(180.))
+                                    .child(div().truncate().child(name))
+                                    .child(div().text_color(c.muted).child(text::size(*size))),
+                            )
+                            .child(remove)
+                            .into_any_element()
+                    }
+                },
+                Attach::Text { length, lines, name, .. } => {
+                    let about = format!("{length} ký tự, {lines} dòng");
+                    card()
+                        .child(icon("file", 24., c.accent))
+                        .child(
+                            div()
+                                .w(px(200.))
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded_md()
+                                        .bg(c.panel)
+                                        .border_1()
+                                        .border_color(c.border)
+                                        .child(Input::new(name)),
+                                )
+                                .child(
+                                    div().flex().gap_2().text_size(px(11.5)).text_color(c.muted).child(about).child(
+                                        div()
+                                            .id(("as-text", i))
+                                            // The composer is not made for more, and Zalo would refuse it.
+                                            .when(*length > 20_000, |d| d.invisible())
+                                            .text_color(c.accent)
+                                            .cursor_pointer()
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.file_to_text(i, window, cx)
+                                                }),
+                                            )
+                                            .child("Gửi dạng chữ"),
+                                    ),
+                                ),
+                        )
+                        .child(remove)
+                        .into_any_element()
+                }
+            };
+            out.push(el);
+        }
+        out
+    }
+
+    /// Length of a long text, and the way to send it as a file.
+    fn long_text_bar(&self, length: usize, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let over = length > LONG;
+        let hint = match (over, self.plain) {
+            (true, false) => "Tin dài, Enter sẽ chuyển thành tệp",
+            (true, true) => "Sẽ gửi dạng chữ, Zalo có thể từ chối tin quá dài",
+            _ => "",
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .text_size(px(11.5))
+            .text_color(c.muted)
+            .child(div().when(over, |d| d.text_color(c.danger)).child(format!("{length}/{LONG}")))
+            .child(div().flex_1().child(hint))
+            .child(
+                div()
+                    .id("as-file")
+                    .px_3()
+                    .py(px(3.))
+                    .rounded_full()
+                    .bg(c.selected)
+                    .text_color(c.accent)
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.85))
+                    .on_click(cx.listener(|this, _, window, cx| this.text_to_file(window, cx)))
+                    .child("Gửi thành tệp"),
             )
             .into_any_element()
     }
@@ -635,9 +964,10 @@ impl Chat {
                     .rounded_md()
                     .cursor_pointer()
                     .hover(|d| d.bg(c.hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         this.cmd(Cmd::SendSticker(this.thread, s.clone()), cx);
                         this.panel = None;
+                        this.focus(window, cx);
                         cx.notify();
                     }))
                     .when_some(pic, |d, p| d.child(img(p).size_full().object_fit(ObjectFit::Contain)))
@@ -775,13 +1105,18 @@ impl Render for Chat {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .on_drop(cx.listener(|this, p: &ExternalPaths, _, cx| this.add_files(p.paths(), cx)))
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(c.selected))
+                    .on_drop(cx.listener(|this, p: &ExternalPaths, window, cx| {
+                        this.add_files(p.paths(), cx);
+                        this.focus(window, cx);
+                    }))
                     .child(self.header(window, cx))
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus(window, cx)))
                             .child(self.timeline.clone().cached(StyleRefinement::default().size_full())),
                     )
                     .child(self.composer(window, cx)),

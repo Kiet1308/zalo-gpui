@@ -2,7 +2,7 @@
 
 use crate::{
     Body, Contact, Conv, Error, Kind, Message, Quote, Result, Status, Sticker, Thread,
-    api::Api,
+    api::{self, Api},
     crypto,
     http::{Client, USER_AGENT, is_zalo_host},
     id_of, int_of,
@@ -227,8 +227,6 @@ struct Ctx {
     /// Uploads waiting for the socket to report the final url, and urls that arrived first.
     waiting: RefCell<HashMap<String, oneshot::Sender<String>>>,
     finished: RefCell<HashMap<String, String>>,
-    /// Files being sent, shown from disk until the server's copy is known.
-    local: RefCell<HashMap<String, PathBuf>>,
     /// Socket requests waiting for their answer: (error code, data).
     requests: RefCell<HashMap<String, oneshot::Sender<(i64, Value)>>>,
     request_id: Cell<u32>,
@@ -283,7 +281,6 @@ async fn run(
         last_cli: Cell::new(0),
         waiting: RefCell::default(),
         finished: RefCell::default(),
-        local: RefCell::default(),
         requests: RefCell::default(),
         request_id: Cell::new(0),
         sync_events: RefCell::default(),
@@ -1344,35 +1341,53 @@ impl Ctx {
                 self.emit(Event::Discarded { thread: t, cli });
                 self.send_text(t, text, m.quote.map(|q| q.msg_id), vec![]).await
             }
-            _ => Err(Error::Other("Hãy chọn lại tệp để gửi".into())),
+            Body::Photo { url, .. } | Body::File { url, .. } => {
+                let Some(path) = self.store.own_file(&url).filter(|p| p.is_file()) else {
+                    return Err(Error::Other("Hãy chọn lại tệp để gửi".into()));
+                };
+                self.store.discard(t, cli)?;
+                self.emit(Event::Discarded { thread: t, cli });
+                self.send_files(t, vec![path]).await
+            }
+            _ => Err(Error::Other("Không gửi lại được loại tin này".into())),
         }
     }
 
     async fn send_files(&self, t: Thread, files: Vec<PathBuf>) -> Result<()> {
+        let photos = files.iter().filter(|p| api::is_photo(p)).count();
+        let mut places = api::Album::places(photos, now_ms()).into_iter();
+        // Everything shows up at once, then goes out one by one.
+        let mut queue = Vec::with_capacity(files.len());
         for path in files {
             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let size = std::fs::metadata(&path).map_or(0, |m| m.len());
-            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-            let image = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp");
             let url = format!("local:{}", self.next_cli());
-            let (body, kind) = match imagesize::size(&path) {
-                Ok(d) if image => {
+            let photo = if api::is_photo(&path) { imagesize::size(&path).ok() } else { None };
+            let (body, kind, album) = match photo {
+                Some(d) => {
                     let (w, h) = (d.width as u32, d.height as u32);
-                    (Body::Photo { thumb: url.clone(), url: url.clone(), w, h, caption: String::new() }, "chat.photo")
+                    let body = Body::Photo { thumb: url.clone(), url: url.clone(), w, h, caption: String::new() };
+                    (body, "chat.photo", places.next().flatten())
                 }
-                _ => (Body::File { url: url.clone(), name, size }, "share.file"),
+                None => (Body::File { url: url.clone(), name, size }, "share.file", None),
             };
-            self.local.borrow_mut().insert(url, path.clone());
-            let cli = self.pending(t, body, kind, None)?;
-            let res = self.send_file(t, cli, &path).await;
-            self.settle(t, cli, res)?;
+            self.store.set(&url, &path.to_string_lossy())?;
+            queue.push((self.pending(t, body, kind, None)?, path, album));
         }
-        Ok(())
+        let mut failed = None;
+        for (cli, path, album) in queue {
+            let res = self.send_file(t, cli, &path, album).await;
+            // One bad file must not hold back the rest.
+            if let Err(e) = self.settle(t, cli, res) {
+                failed = Some(e);
+            }
+        }
+        failed.map_or(Ok(()), Err)
     }
 
-    async fn send_file(&self, t: Thread, cli: u64, path: &Path) -> Result<u64> {
+    async fn send_file(&self, t: Thread, cli: u64, path: &Path, album: Option<api::Album>) -> Result<u64> {
         let api = self.need_api()?;
-        let mut up = api.upload(t, cli, path).await?;
+        let mut up = api.upload(t, cli, path, album).await?;
         if let Some(id) = up.wait_for.take() {
             let ready = self.finished.borrow_mut().remove(&id);
             let url = match ready {
@@ -1425,9 +1440,7 @@ impl Ctx {
     // ---- media ----
 
     async fn fetch(&self, url: &str) -> Option<Vec<u8>> {
-        // Only files this session is sending; a `local:` url from the network finds nothing here.
-        let own = self.local.borrow().get(url).cloned();
-        if let Some(path) = own {
+        if let Some(path) = self.store.own_file(url) {
             return std::fs::read(path).ok();
         }
         let path = self.dir.join("cache").join(crypto::md5_hex(url));

@@ -2,7 +2,13 @@
 
 use crate::{images, text};
 use gpui::{Context, EventEmitter, RenderImage, SharedString, SystemNotification};
-use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
 use zalo_core::{
     Cmd, Contact, Conv, Engine, Event, Kind, Message, Status, Sticker, Thread,
     engine::{Net, SyncState},
@@ -67,6 +73,50 @@ pub enum Changed {
     Chat(Thread, Rc<std::cell::RefCell<Option<ChatEvent>>>),
 }
 
+/// What was being written in a conversation and has not been sent.
+#[derive(Clone, Default, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Draft {
+    pub text: SharedString,
+    pub files: Vec<Kept>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Kept {
+    File(PathBuf),
+    Text { name: SharedString, text: SharedString },
+}
+
+impl Draft {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.files.is_empty()
+    }
+
+    pub fn preview(&self) -> SharedString {
+        if self.text.trim().is_empty() {
+            return format!("[{} tệp đính kèm]", self.files.len()).into();
+        }
+        // Enough for one line of the list.
+        self.text.chars().take(120).map(|c| if c == '\n' { ' ' } else { c }).collect::<String>().into()
+    }
+}
+
+fn load_drafts(path: &Path) -> HashMap<Thread, Draft> {
+    let text = std::fs::read(path).unwrap_or_default();
+    let saved: HashMap<String, Draft> = serde_json::from_slice(&text).unwrap_or_default();
+    saved.into_iter().filter_map(|(tag, d)| Some((thread_of_tag(&tag)?, d))).collect()
+}
+
+fn save_drafts(path: &Path, drafts: &HashMap<Thread, Draft>) -> std::io::Result<()> {
+    if drafts.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let saved: HashMap<String, &Draft> = drafts.iter().map(|(t, d)| (tag(*t), d)).collect();
+    std::fs::write(path, serde_json::to_vec(&saved)?)
+}
+
 pub struct Model {
     pub engine: Rc<Engine>,
     pub me: Option<Contact>,
@@ -81,8 +131,9 @@ pub struct Model {
     pub notice: Option<SharedString>,
     pub sync: Option<SyncState>,
     pub window_active: bool,
-    /// Unsent text per conversation.
-    pub drafts: HashMap<Thread, SharedString>,
+    pub drafts: HashMap<Thread, Draft>,
+    /// Where drafts outlive the window, which is gone while the app waits in the tray.
+    drafts_file: Option<PathBuf>,
     /// Conversation to show once the lists are in.
     first: Option<Thread>,
     notice_id: usize,
@@ -116,7 +167,7 @@ fn people(kind: Kind, list: Vec<Contact>) -> Vec<Person> {
 }
 
 impl Model {
-    pub fn new(engine: Rc<Engine>, first: Option<Thread>) -> Self {
+    pub fn new(engine: Rc<Engine>, first: Option<Thread>, drafts_file: Option<PathBuf>) -> Self {
         Self {
             engine,
             me: None,
@@ -131,10 +182,26 @@ impl Model {
             notice: None,
             sync: None,
             window_active: false,
-            drafts: HashMap::new(),
+            drafts: drafts_file.as_deref().map(load_drafts).unwrap_or_default(),
+            drafts_file,
             first,
             notice_id: 0,
             lists_changed: false,
+        }
+    }
+
+    pub fn keep_draft(&mut self, t: Thread, draft: Draft) {
+        if draft.is_empty() {
+            self.drafts.remove(&t);
+        } else {
+            self.drafts.insert(t, draft);
+        }
+    }
+
+    pub fn save_drafts(&self) {
+        if let Some(path) = &self.drafts_file {
+            // The window is closing, so there is nobody left to tell.
+            let _ = save_drafts(path, &self.drafts);
         }
     }
 
@@ -286,6 +353,7 @@ impl Model {
                 self.me = None;
                 self.open = None;
                 self.drafts.clear();
+                self.save_drafts();
                 self.hits.clear();
                 self.friends.clear();
                 self.groups.clear();
@@ -404,6 +472,27 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drafts_survive_the_window() {
+        let path = std::env::temp_dir().join(format!("zalo-drafts-{}.json", std::process::id()));
+        let t = Thread { kind: Kind::Group, id: 9 };
+        let d = Draft {
+            text: "dở\ndang".into(),
+            files: vec![
+                Kept::File("a.png".into()),
+                Kept::Text { name: "message.txt".into(), text: "x".repeat(5000).into() },
+            ],
+        };
+        assert_eq!(d.preview(), "dở dang");
+        assert_eq!(Draft { text: " ".into(), ..d.clone() }.preview(), "[2 tệp đính kèm]");
+        assert!(Draft { text: "\n".into(), files: vec![] }.is_empty());
+        save_drafts(&path, &HashMap::from([(t, d.clone())])).unwrap();
+        assert_eq!(load_drafts(&path).get(&t), Some(&d));
+        save_drafts(&path, &HashMap::new()).unwrap();
+        assert!(!path.exists());
+        save_drafts(&path, &HashMap::new()).unwrap();
+    }
 
     #[test]
     fn tags_roundtrip() {

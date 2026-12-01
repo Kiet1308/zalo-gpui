@@ -33,7 +33,7 @@ foreach ($c in $Clicks) {
     if ($c.StartsWith("k:")) {
         # A key by virtual key code, such as k:27 for Escape.
         $vk = [IntPtr][int]$c.Substring(2)
-        [void][W]::PostMessageW($h, 0x100, $vk, [IntPtr]1); [void][W]::PostMessageW($h, 0x101, $vk, [IntPtr]1)
+        [void][W]::PostMessageW($h, 0x100, $vk, [IntPtr]1); [void][W]::PostMessageW($h, 0x101, $vk, [IntPtr]0xC0000001L)
         Start-Sleep -Milliseconds 600
         continue
     }

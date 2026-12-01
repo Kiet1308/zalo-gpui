@@ -67,6 +67,9 @@ fn main() {
         cx.set_app_identity("dev.zalo-gpui", "Zalo GPUI");
         gpui_base::init(cx);
         cx.set_global(Settings::load());
+        // A chat is typed and clicked at the same time; the pointer stays visible.
+        cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
+        cx.background_spawn(async { chat::clean_temp() }).detach();
         cx.bind_keys([
             KeyBinding::new("escape", Dismiss, None),
             KeyBinding::new("ctrl-k", FocusSearch, None),
@@ -74,7 +77,8 @@ fn main() {
         ]);
         theme::apply(cx.global::<Settings>().appearance(cx.window_appearance()), cx);
         images::init(engine.clone(), cx);
-        let model = cx.new(|_| Model::new(engine.clone(), first));
+        let drafts = offline.is_none().then(|| model::data_dir().join("drafts.json"));
+        let model = cx.new(|_| Model::new(engine.clone(), first, drafts));
 
         // Application wide, so they work no matter what has the focus.
         let m = model.clone();
@@ -109,6 +113,7 @@ fn main() {
         cx.on_window_closed(move |cx, _| {
             // Signed out there is nothing to wait for, so closing ends the program.
             let stay = stay && matches!(m.read(cx).login, Login::In);
+            m.read(cx).save_drafts();
             #[cfg(windows)]
             {
                 tray::remove_icon();
@@ -125,12 +130,14 @@ fn main() {
         #[cfg(windows)]
         {
             let tray = tray::start();
+            let m = model.clone();
             cx.spawn(async move |cx| {
                 while let Ok(e) = tray.recv().await {
                     cx.update(|cx| match e {
                         tray::TrayEvent::Open | tray::TrayEvent::OpenLast => show(cx),
                         tray::TrayEvent::Quit => {
                             tray::remove_icon();
+                            m.read(cx).save_drafts();
                             cx.quit();
                         }
                     });

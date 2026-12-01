@@ -147,6 +147,22 @@ pub fn initials(name: &str) -> String {
     first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
 }
 
+/// Length as the server counts it.
+pub fn length(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
+/// File name for text sent as a file. An empty name or a missing extension gets the usual one.
+pub fn file_name(typed: &str) -> String {
+    let typed = typed.trim();
+    let (stem, ext) = match typed.rsplit_once('.') {
+        Some((stem, ext)) if !ext.trim().is_empty() => (stem.trim(), ext.trim()),
+        _ => (typed.trim_end_matches('.'), "txt"),
+    };
+    let stem = if stem.is_empty() { "message" } else { stem };
+    zalo_core::engine::safe_name(&format!("{stem}.{ext}"))
+}
+
 /// The `@name` the text ends with: where the `@` is and what follows it.
 pub fn mention_query(before_cursor: &str) -> Option<(usize, &str)> {
     let at = before_cursor.rfind('@')?;
@@ -197,6 +213,18 @@ mod tests {
         assert_eq!(got, ["https://a.vn/x?y=1", "www.example.com"]);
         assert_eq!(href("www.example.com"), "https://www.example.com");
         assert!(links("không có gì").is_empty());
+    }
+
+    #[test]
+    fn names_for_text_files() {
+        assert_eq!(file_name(""), "message.txt");
+        assert_eq!(file_name("  ghi chú  "), "ghi chú.txt");
+        assert_eq!(file_name("main.rs"), "main.rs");
+        assert_eq!(file_name(".rs"), "message.rs");
+        assert_eq!(file_name("a."), "a.txt");
+        assert_eq!(file_name("a.b.json"), "a.b.json");
+        assert_eq!(file_name("..\\x.txt"), "_x.txt");
+        assert_eq!(length("a😀"), 3);
     }
 
     #[test]

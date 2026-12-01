@@ -2,7 +2,7 @@
 
 use crate::{Body, Contact, Conv, Kind, Message, Result, Status, Thread};
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub struct Store(Connection);
 
@@ -80,6 +80,12 @@ impl Store {
     pub fn set(&self, k: &str, v: &str) -> Result<()> {
         self.0.execute("INSERT OR REPLACE INTO kv VALUES(?, ?)", [k, v])?;
         Ok(())
+    }
+
+    /// Where a file sent from here is on disk, under the `local:` url its message has until the server's copy is
+    /// known. Survives a restart, so a failed send can be shown and repeated.
+    pub fn own_file(&self, url: &str) -> Option<PathBuf> {
+        self.get(url).filter(|_| url.starts_with("local:")).map(PathBuf::from)
     }
 
     /// Local data belongs to one account; another one starts clean.
@@ -554,6 +560,15 @@ mod tests {
             assert_eq!(page.len(), 1, "echo_first={echo_first}");
             assert_eq!((page[0].id, page[0].status), (9, Status::Sent));
         }
+    }
+
+    #[test]
+    fn own_files_are_found_only_by_local_urls() {
+        let s = store();
+        s.set("local:5", "C:/a.png").unwrap();
+        s.set("other", "C:/b.png").unwrap();
+        assert_eq!(s.own_file("local:5"), Some("C:/a.png".into()));
+        assert_eq!((s.own_file("other"), s.own_file("local:6")), (None, None));
     }
 
     #[test]

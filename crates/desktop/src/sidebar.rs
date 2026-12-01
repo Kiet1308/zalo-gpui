@@ -207,7 +207,7 @@ impl Sidebar {
                 title: r.title.clone(),
                 avatar: r.conv.avatar.clone(),
                 sub: match m.drafts.get(&r.conv.thread) {
-                    Some(d) if m.open != Some(r.conv.thread) => d.replace('\n', " ").into(),
+                    Some(d) if m.open != Some(r.conv.thread) => d.preview(),
                     _ => r.preview.clone(),
                 },
                 draft: m.open != Some(r.conv.thread) && m.drafts.contains_key(&r.conv.thread),

@@ -17,6 +17,35 @@ pub struct Api {
     pub acc: std::sync::Arc<Account>,
 }
 
+/// A photo's place among those sent together, which receivers see as one grid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Album {
+    pub id: u64,
+    pub index: usize,
+    pub total: usize,
+}
+
+impl Album {
+    /// The server lays out at most this many together.
+    const LIMIT: usize = 10;
+
+    /// Places for `photos` pictures sent in one go. A picture on its own has none.
+    pub fn places(photos: usize, id: u64) -> Vec<Option<Album>> {
+        let place = |i: usize| {
+            let group = i / Self::LIMIT;
+            let total = (photos - group * Self::LIMIT).min(Self::LIMIT);
+            (total > 1).then(|| Album { id: id + group as u64, index: i % Self::LIMIT, total })
+        };
+        (0..photos).map(place).collect()
+    }
+}
+
+/// Whether Zalo takes this file as a picture rather than a document.
+pub fn is_photo(path: &Path) -> bool {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") && imagesize::size(path).is_ok()
+}
+
 pub struct Uploaded {
     pub params: Map<String, Value>,
     /// Non-image uploads finish over the socket, under this id.
@@ -267,7 +296,7 @@ impl Api {
     }
 
     /// Uploads one file chunk by chunk, reading only a chunk at a time.
-    pub async fn upload(&self, t: Thread, cli: u64, path: &Path) -> Result<Uploaded> {
+    pub async fn upload(&self, t: Thread, cli: u64, path: &Path, album: Option<Album>) -> Result<Uploaded> {
         use std::io::Read;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -275,8 +304,7 @@ impl Api {
         if size == 0 || size > self.acc.max_file_mb << 20 {
             return Err(Error::Other(format!("Tệp phải từ 1 byte đến {} MB", self.acc.max_file_mb)));
         }
-        let image = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp");
-        let dims = if image { imagesize::size(path).ok() } else { None };
+        let dims = if is_photo(path) { imagesize::size(path).ok() } else { None };
         let (group, (key, id)) = (t.kind == Kind::Group, target(t));
         let chunks = size.div_ceil(self.acc.chunk as u64);
         let kind = if dims.is_some() { "photo_original" } else { "asyncfile" };
@@ -326,6 +354,18 @@ impl Api {
                 ("hdSize".into(), size.to_string().into()),
                 ("jcp".into(), r#"{"convertible":"jxl"}"#.into()),
             ]);
+            if let Some(a) = album {
+                p.extend([
+                    ("groupLayoutId".into(), a.id.to_string().into()),
+                    ("isGroupLayout".into(), 1.into()),
+                    ("idInGroup".into(), a.index.into()),
+                    ("totalItemInGroup".into(), a.total.into()),
+                    (
+                        "extMsgProp".into(),
+                        json!({ "groupMediaMsg": { "groupLayoutId": a.id.to_string() } }).to_string().into(),
+                    ),
+                ]);
+            }
             return Ok(Uploaded { params: p, wait_for: None, endpoint: "photo_original/send" });
         }
         p.extend([
@@ -423,6 +463,19 @@ fn user(u: &Value) -> Contact {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photos_sent_together_share_a_grid() {
+        assert_eq!(Album::places(1, 7), [None]);
+        let two = Album::places(2, 7);
+        assert_eq!(two[1], Some(Album { id: 7, index: 1, total: 2 }));
+        let many = Album::places(13, 7);
+        assert_eq!(many[9], Some(Album { id: 7, index: 9, total: 10 }));
+        assert_eq!(many[10], Some(Album { id: 8, index: 0, total: 3 }));
+        // The eleventh alone is an ordinary photo.
+        assert_eq!(Album::places(11, 7)[10], None);
+        assert!(Album::places(0, 7).is_empty());
+    }
 
     #[test]
     fn user_shapes() {

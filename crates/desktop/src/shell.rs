@@ -57,8 +57,11 @@ impl Shell {
                 }
                 Changed::Dismiss => {
                     let chat = this.chat.clone();
-                    if !chat.is_some_and(|chat| chat.update(cx, |chat, cx| chat.dismiss(cx))) {
+                    if !chat.as_ref().is_some_and(|chat| chat.update(cx, |chat, cx| chat.dismiss(cx))) {
                         this.sidebar.update(cx, |s, cx| s.dismiss(window, cx));
+                    }
+                    if let Some(chat) = chat {
+                        chat.update(cx, |chat, cx| chat.focus(window, cx));
                     }
                 }
                 Changed::FocusSearch => {

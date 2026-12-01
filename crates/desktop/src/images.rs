@@ -192,6 +192,17 @@ fn to_render(img: DynamicImage) -> (RenderImage, usize) {
     (RenderImage::new(vec![Frame::new(rgba)]), bytes)
 }
 
+/// Any picture as PNG, for formats Zalo would deliver as a document, such as the bitmap of a screenshot.
+pub fn to_png(bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let img = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?.decode().ok()?;
+    let mut out = vec![];
+    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Sub);
+    // Screenshots carry an alpha channel that is either unused or zero.
+    img.into_rgb8().write_with_encoder(encoder).ok()?;
+    Some(out)
+}
+
 /// Decodes bytes that are already in memory, such as the login QR.
 pub fn from_bytes(bytes: &[u8], side: u32) -> Option<Arc<RenderImage>> {
     decode(bytes, side).map(|(img, _)| Arc::new(img))
@@ -200,6 +211,33 @@ pub fn from_bytes(bytes: &[u8], side: u32) -> Option<Arc<RenderImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshots_become_png() {
+        let src = image::RgbImage::from_pixel(40, 20, image::Rgb([10, 20, 30]));
+        let mut bmp = vec![];
+        src.write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+        let png = to_png(&bmp).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        let back = image::load_from_memory(&png).unwrap().into_rgb8();
+        assert_eq!((back.dimensions(), back.get_pixel(0, 0).0), ((40, 20), [10, 20, 30]));
+        assert!(to_png(b"junk").is_none());
+
+        // What the clipboard holds after a screenshot: 32 bits, bottom row first, alpha left at zero.
+        let pixels = [[3u8, 2, 1, 0], [6, 5, 4, 0], [9, 8, 7, 0], [12, 11, 10, 0]].concat();
+        for masks in [&[][..], &[0x00ff_0000u32, 0xff00, 0xff][..]] {
+            let start = 54 + masks.len() as u32 * 4;
+            let mut bmp = b"BM".to_vec();
+            bmp.extend([start + 16, 0, start, 40, 2, 2].iter().flat_map(|v: &u32| v.to_le_bytes()));
+            bmp.extend([1u16, 32].iter().flat_map(|v| v.to_le_bytes()));
+            let compression = if masks.is_empty() { 0 } else { 3 };
+            bmp.extend([compression, 16, 0, 0, 0, 0].iter().flat_map(|v: &u32| v.to_le_bytes()));
+            bmp.extend(masks.iter().flat_map(|v| v.to_le_bytes()));
+            bmp.extend(&pixels);
+            let back = image::load_from_memory(&to_png(&bmp).unwrap()).unwrap().into_rgb8();
+            assert_eq!(back.into_raw(), [7, 8, 9, 10, 11, 12, 1, 2, 3, 4, 5, 6]);
+        }
+    }
 
     #[test]
     fn decode_scales_and_swaps_channels() {
