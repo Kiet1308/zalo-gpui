@@ -491,7 +491,7 @@ impl Chat {
 
     fn close_video(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((view, _)) = self.video.take() {
-            view.update(cx, |v, _| v.close(window));
+            view.update(cx, |v, cx| v.close(window, cx));
         }
         self.focus(window, cx);
         cx.notify();

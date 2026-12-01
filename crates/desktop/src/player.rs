@@ -258,8 +258,12 @@ impl VideoView {
     }
 
     /// Takes the picture off the screen, before this view goes away.
-    pub fn close(&mut self, window: &mut Window) {
-        self.player = None;
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(mut p) = self.player.take() {
+            p.hide();
+            // Shutting everything down takes a moment.
+            cx.background_spawn(async move { drop(p) }).detach();
+        }
         if self.fullscreen {
             self.fullscreen = false;
             window.toggle_fullscreen();
@@ -532,7 +536,7 @@ mod sys {
                 Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP},
                 Direct3D11::*,
                 DirectComposition::*,
-                Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice},
+                Dxgi::{Common::DXGI_FORMAT_B8G8R8A8_UNORM, IDXGIDevice, IDXGIDevice3},
             },
             Media::MediaFoundation::*,
             System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
@@ -618,7 +622,8 @@ mod sys {
             // SAFETY: plain object creation; everything handed over is counted.
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| _ = MFStartup(MF_VERSION, MFSTARTUP_FULL));
                 let d3d = device(D3D_DRIVER_TYPE_HARDWARE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT)
                     .or_else(|_| device(D3D_DRIVER_TYPE_WARP, D3D11_CREATE_DEVICE_FLAG(0)))?;
                 let _ = d3d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
@@ -667,6 +672,18 @@ mod sys {
                 self.screen = attach().ok();
             }
             self.screen.is_some()
+        }
+
+        /// Takes the picture off the window.
+        pub fn hide(&mut self) {
+            self.play(false);
+            if let Some(s) = self.screen.take() {
+                // SAFETY: plain calls.
+                unsafe {
+                    let _ = s.target.SetRoot(None);
+                    let _ = s.device.Commit();
+                }
+            }
         }
 
         /// Where the picture goes, in logical pixels.
@@ -729,14 +746,19 @@ mod sys {
 
     impl Drop for Player {
         fn drop(&mut self) {
+            self.hide();
             // SAFETY: last use of all of them.
             unsafe {
-                if let Some(s) = &self.screen {
-                    let _ = s.target.SetRoot(None);
-                    let _ = s.device.Commit();
-                }
+                let _ = self.engine.SetSource(&BSTR::new());
                 let _ = self.engine.Shutdown();
-                let _ = MFShutdown();
+                // Without these the driver holds on to what it allocated for the pictures.
+                if let Ok(context) = self.d3d.GetImmediateContext() {
+                    context.ClearState();
+                    context.Flush();
+                }
+                if let Ok(dxgi) = self.d3d.cast::<IDXGIDevice3>() {
+                    dxgi.Trim();
+                }
             }
         }
     }
