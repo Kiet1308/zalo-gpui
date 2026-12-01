@@ -7,11 +7,14 @@ use crate::{
     timeline::{Ask, Timeline},
 };
 use gpui::{
-    AnyElement, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FontWeight, MouseButton,
-    ObjectFit, PathPromptOptions, Pixels, Point, SharedString, StyleRefinement, Subscription, Task, Window, anchored,
-    deferred, div, img, prelude::*, px, relative,
+    AnyElement, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, FontWeight,
+    KeyDownEvent, MouseButton, ObjectFit, PathPromptOptions, Pixels, Point, SharedString, StyleRefinement,
+    Subscription, Task, Window, anchored, deferred, div, img, prelude::*, px,
 };
-use gpui_base::input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState};
+use gpui_base::input::{
+    IndentInline, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp, Paste, Textarea,
+    TextareaState,
+};
 use std::{
     path::PathBuf,
     time::{Duration, Instant},
@@ -28,6 +31,15 @@ const EMOJI: [&str; 48] = [
 /// The server does not announce its own limit, so plain text always stays possible.
 const OFFER: usize = 600;
 const LONG: usize = 2000;
+
+/// Photos of the conversation, one of them on screen.
+struct Viewer {
+    photos: Vec<(String, u32, u32)>,
+    at: usize,
+    zoom: bool,
+    /// Keeps the keyboard away from the composer underneath.
+    focus: FocusHandle,
+}
 
 enum Attach {
     File(PathBuf, u64),
@@ -109,7 +121,7 @@ pub struct Chat {
     reply: Option<Message>,
     menu: Option<(Point<Pixels>, u64, u64)>,
     panel: Option<Panel>,
-    viewer: Option<String>,
+    viewer: Option<Viewer>,
     members: Vec<Contact>,
     show_members: bool,
     typing: Option<(String, Task<()>)>,
@@ -117,6 +129,8 @@ pub struct Chat {
     /// Group members matching the `@name` being typed, and where it starts.
     suggest: Vec<(u64, String)>,
     suggest_at: usize,
+    /// The suggestion that Enter takes.
+    pick: usize,
     _subs: [Subscription; 4],
 }
 
@@ -131,14 +145,27 @@ impl Chat {
                 .placeholder("Nhập tin nhắn, Shift+Enter để xuống dòng")
         });
         let sticker_query = cx.new(|cx| InputState::new(window, cx).placeholder("Tìm nhãn dán, ví dụ: vui, chào"));
-        input.update(cx, |i, cx| i.focus(window, cx));
+        input.update(cx, |i, cx| {
+            let end = i.value().len();
+            i.set_selected_range(end..end, cx);
+            i.focus(window, cx);
+        });
 
         let timeline = cx.new(|cx| Timeline::new(model.clone(), thread, cx));
         let subs = [
             cx.subscribe_in(&timeline, window, |this, _, e, window, cx| {
                 match e {
                     Ask::Menu { at, id, cli } => this.menu = Some((*at, *id, *cli)),
-                    Ask::View(url) => this.viewer = Some(url.clone()),
+                    Ask::View(url) => {
+                        let mut photos = this.timeline.read(cx).photos();
+                        let at = photos.iter().position(|p| p.0 == *url).unwrap_or_else(|| {
+                            photos.push((url.clone(), 0, 0));
+                            photos.len() - 1
+                        });
+                        let focus = cx.focus_handle();
+                        focus.focus(window, cx);
+                        this.viewer = Some(Viewer { photos, at, zoom: false, focus });
+                    }
                     Ask::Sync => this.model.update(cx, |m, cx| m.start_sync(cx)),
                     Ask::Reply { id, cli } => {
                         this.reply = this.timeline.read(cx).message(*id, *cli).cloned();
@@ -200,6 +227,7 @@ impl Chat {
             last_typing: None,
             suggest: vec![],
             suggest_at: 0,
+            pick: 0,
             _subs: subs,
         }
     }
@@ -248,7 +276,12 @@ impl Chat {
 
     /// Closes the topmost thing that is open. Returns false when there was nothing to close.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
-        let closed = self.viewer.take().is_some()
+        if self.viewer.take().is_some() {
+            images::trim(cx);
+            cx.notify();
+            return true;
+        }
+        let closed = false
             || self.menu.take().is_some()
             || !std::mem::take(&mut self.suggest).is_empty()
             || self.panel.take().is_some()
@@ -267,9 +300,22 @@ impl Chat {
         let (value, cursor) = (input.value(), input.cursor());
         let Some((at, query)) = value.get(..cursor).and_then(text::mention_query) else { return };
         let query = text::fold(query);
-        let hits = self.members.iter().filter(|m| text::fold(&m.name).split(' ').any(|w| w.starts_with(&query)));
+        let inner = format!(" {query}");
+        let hit = |name: &str| name.starts_with(&query) || name.contains(&inner);
+        let hits = self.members.iter().filter(|m| hit(&text::fold(&m.name)));
         self.suggest = hits.take(6).map(|m| (m.id, m.name.clone())).collect();
         self.suggest_at = at;
+        self.pick = 0;
+    }
+
+    /// Moves through the suggestions; returns false when there are none.
+    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let n = self.suggest.len();
+        if n > 0 {
+            self.pick = (self.pick as isize + by).rem_euclid(n as isize) as usize;
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     fn accept_mention(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -308,7 +354,7 @@ impl Chat {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((_, name)) = self.suggest.first().cloned() {
+        if let Some((_, name)) = self.suggest.get(self.pick).cloned() {
             return self.accept_mention(&name, window, cx);
         }
         let text = self.input.read(cx).value().trim().to_owned();
@@ -376,7 +422,7 @@ impl Chat {
             Attach::Busy(_) => None,
         });
         let draft = Draft { files: files.collect(), text: self.input.read(cx).value() };
-        self.model.update(cx, |m, _| m.keep_draft(self.thread, draft));
+        self.model.update(cx, |m, cx| m.keep_draft(self.thread, draft, cx));
     }
 
     // ---- attachments ----
@@ -417,7 +463,11 @@ impl Chat {
     }
 
     fn add_files(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        let before = self.files.len();
         self.files.extend(paths.iter().cloned().filter_map(Attach::file));
+        if self.files.len() - before < paths.len() {
+            self.complain("Chỉ gửi được tệp, không gửi được thư mục".into(), cx);
+        }
         self.keep(cx);
         cx.notify();
     }
@@ -570,7 +620,9 @@ impl Chat {
                     .flex_1()
                     .min_w_0()
                     .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .when(!sub.is_empty(), |d| d.child(div().text_size(px(12.)).text_color(c.muted).child(sub))),
+                    .when(!sub.is_empty(), |d| {
+                        d.child(div().truncate().text_size(px(12.)).text_color(c.muted).child(sub))
+                    }),
             )
             .when(group, |d| {
                 d.child(self.button("members", "people", self.show_members, cx, |this, _, _, cx| {
@@ -630,7 +682,14 @@ impl Chat {
             }));
         }
         if failed {
-            entries.push(self.entry("undo", "Gửi lại", cx, move |this, _, cx| this.cmd(Cmd::Retry(t, cli), cx)));
+            let names: Vec<_> = self.members.iter().map(|m| (m.id, m.name.clone())).collect();
+            let mentions = match &m.body {
+                Body::Text { text } => text::mentions(text, &names),
+                _ => vec![],
+            };
+            entries.push(self.entry("undo", "Gửi lại", cx, move |this, _, cx| {
+                this.cmd(Cmd::Retry(t, cli, mentions.clone()), cx);
+            }));
             entries.push(self.entry("close", "Xoá", cx, move |this, _, cx| this.cmd(Cmd::Discard(t, cli), cx)));
         } else if mine && known && alive {
             entries.push(self.entry("undo", "Thu hồi", cx, move |this, _, cx| this.cmd(Cmd::Recall(t, id), cx)));
@@ -772,6 +831,22 @@ impl Chat {
                             .bg(c.bg)
                             .text_size(px(14.))
                             .capture_action(cx.listener(Self::paste))
+                            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
+                            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
+                            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                                if let Some((_, name)) = this.suggest.get(this.pick).cloned() {
+                                    cx.stop_propagation();
+                                    this.accept_mention(&name, window, cx);
+                                }
+                            }))
+                            .capture_action(cx.listener(|this, _: &MovePageUp, window, cx| {
+                                cx.stop_propagation();
+                                this.timeline.update(cx, |t, cx| t.page(-0.9, window, cx));
+                            }))
+                            .capture_action(cx.listener(|this, _: &MovePageDown, window, cx| {
+                                cx.stop_propagation();
+                                this.timeline.update(cx, |t, cx| t.page(0.9, window, cx));
+                            }))
                             .child(Textarea::new(&self.input)),
                     )
                     .child(self.button("send", "send", ready, cx, |this, _, window, cx| this.send(window, cx))),
@@ -916,8 +991,7 @@ impl Chat {
                 .rounded_md()
                 .text_size(px(13.))
                 .cursor_pointer()
-                // Enter picks the first one.
-                .when(i == 0, |d| d.bg(c.selected))
+                .when(i == self.pick, |d| d.bg(c.selected))
                 .hover(|s| s.bg(c.hover))
                 .on_click(cx.listener(move |this, _, window, cx| this.accept_mention(&pick, window, cx)))
                 .child(format!("@{name}"))
@@ -968,6 +1042,7 @@ impl Chat {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.cmd(Cmd::SendSticker(this.thread, s.clone()), cx);
                         this.panel = None;
+                        this.timeline.update(cx, |t, cx| t.follow_end(cx));
                         this.focus(window, cx);
                         cx.notify();
                     }))
@@ -993,12 +1068,14 @@ impl Chat {
             .into_any_element()
     }
 
-    fn members_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn members_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         div()
             .w(px(250.))
             .flex_none()
             .h_full()
+            // In a narrow window it lies over the chat instead of squeezing it.
+            .when(window.viewport_size().width < px(900.), |d| d.absolute().right_0().top_0().occlude().shadow_lg())
             .bg(c.panel)
             .border_l_1()
             .border_color(c.border)
@@ -1046,13 +1123,68 @@ impl Chat {
             .into_any_element()
     }
 
-    fn viewer(&self, url: &str, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss(cx);
+        self.focus(window, cx);
+    }
+
+    /// Shows the photo so many places further.
+    fn turn(&mut self, by: isize, cx: &mut Context<Self>) {
+        if let Some(v) = &mut self.viewer
+            && let Some(at) = v.at.checked_add_signed(by).filter(|at| *at < v.photos.len())
+        {
+            (v.at, v.zoom) = (at, false);
+            cx.notify();
+        }
+    }
+
+    fn viewer(&self, v: &Viewer, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
         let view = window.viewport_size();
-        let pic = images::get(url, view.width.as_f32().max(view.height.as_f32()), window, cx);
-        let save = url.to_owned();
+        let (url, w, h) = &v.photos[v.at];
+        // Sizes in logical pixels; a photo is never drawn larger than it is, unless zoomed.
+        let (room_w, room_h) = (view.width.as_f32() * 0.94, view.height.as_f32() * 0.94);
+        let s = window.scale_factor();
+        let (w, h) = (*w as f32 / s, *h as f32 / s);
+        let known = w > 0. && h > 0.;
+        let fit = if known { (room_w / w).min(room_h / h).min(1.) } else { 1. };
+        let scale = if v.zoom { (fit * 2.).max(1.) } else { fit };
+        let (dw, dh) = if known { (w * scale, h * scale) } else { (room_w.min(room_h), room_w.min(room_h)) };
+        // The smaller one stands in while the zoomed one loads.
+        // Enough to read small print, without a 12 megapixel photo taking 50 MB.
+        let side = dw.max(dh).min(2800. / s);
+        let pic = images::get(url, side, window, cx)
+            .or_else(|| if v.zoom && known { images::get(url, (w * fit).max(h * fit), window, cx) } else { None });
+        let lost = pic.is_none() && images::failed(url, side, window, cx);
+        let save = url.clone();
+        let round = |id: &'static str, name: &'static str| {
+            div()
+                .id(id)
+                .size(px(40.))
+                .rounded_full()
+                .bg(c.shade)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.opacity(0.8))
+                .child(icon(name, 20., gpui::white()))
+        };
+        let side = |d: gpui::Div| d.absolute().top_0().bottom_0().flex().items_center();
         let overlay = div()
             .id("viewer")
+            .track_focus(&v.focus)
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| match e.keystroke.key.as_str() {
+                "left" | "up" | "pageup" => this.turn(-1, cx),
+                "right" | "down" | "pagedown" => this.turn(1, cx),
+                "space" | "enter" => {
+                    if let Some(v) = &mut this.viewer {
+                        v.zoom = !v.zoom;
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            }))
             .occlude()
             .w(view.width)
             .h(view.height)
@@ -1060,30 +1192,61 @@ impl Chat {
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.viewer = None;
-                cx.notify();
-            }))
+            .on_click(cx.listener(|this, _, window, cx| this.close_viewer(window, cx)))
             .map(|d| match pic {
-                Some(i) => d.child(img(i).max_w(relative(0.94)).max_h(relative(0.94)).object_fit(ObjectFit::ScaleDown)),
-                None => d.text_color(c.muted).child("Đang tải ảnh…"),
+                Some(i) => d.child(
+                    div()
+                        .id("zoom")
+                        .max_w(view.width)
+                        .max_h(view.height)
+                        .overflow_scroll()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(v) = &mut this.viewer {
+                                v.zoom = !v.zoom;
+                                cx.notify();
+                            }
+                        }))
+                        .child(if known {
+                            img(i).w(px(dw)).h(px(dh)).flex_none()
+                        } else {
+                            img(i).max_w(px(room_w)).max_h(px(room_h)).object_fit(ObjectFit::ScaleDown)
+                        }),
+                ),
+                None if lost => d.text_color(gpui::white()).child("Chưa tải được ảnh, đóng rồi mở lại để thử lại"),
+                None => d.text_color(gpui::white()).child("Đang tải ảnh…"),
+            })
+            .when(v.at > 0, |d| {
+                d.child(side(div()).left_4().child(round("prev", "back").on_click(cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.turn(-1, cx);
+                }))))
+            })
+            .when(v.at + 1 < v.photos.len(), |d| {
+                d.child(side(div()).right_4().child(round("next", "forward").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.turn(1, cx);
+                    },
+                ))))
             })
             .child(
                 div()
-                    .id("save")
                     .absolute()
                     .top_4()
                     .right_4()
-                    .p_2()
-                    .rounded_md()
-                    .bg(c.shade)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .flex()
+                    .gap_2()
+                    .child(round("save", "down").on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        let name = format!("zalo-{}.jpg", zalo_core::now_ms());
+                        let name = text::photo_name(&save, zalo_core::now_ms());
                         this.model.update(cx, |m, cx| m.open_file(&save, &name, false, cx));
-                    }))
-                    .child(icon("down", 20., gpui::white())),
+                    })))
+                    .child(
+                        round("close-viewer", "close")
+                            .on_click(cx.listener(|this, _, window, cx| this.close_viewer(window, cx))),
+                    ),
             );
         let origin = Point::default();
         deferred(anchored().position(origin).child(appear("viewer-in", overlay))).with_priority(2).into_any_element()
@@ -1093,10 +1256,11 @@ impl Chat {
 impl Render for Chat {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
-        let viewer = self.viewer.clone().map(|u| self.viewer(&u, window, cx));
+        let viewer = self.viewer.as_ref().map(|v| self.viewer(v, window, cx));
         let menu = self.menu(cx);
         div()
             .size_full()
+            .relative()
             .flex()
             .bg(c.bg)
             .child(
@@ -1106,7 +1270,8 @@ impl Render for Chat {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.bg(c.selected))
+                    .relative()
+                    .group("drop")
                     .on_drop(cx.listener(|this, p: &ExternalPaths, window, cx| {
                         this.add_files(p.paths(), cx);
                         this.focus(window, cx);
@@ -1120,9 +1285,26 @@ impl Render for Chat {
                             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.focus(window, cx)))
                             .child(self.timeline.clone().cached(StyleRefinement::default().size_full())),
                     )
-                    .child(self.composer(window, cx)),
+                    .child(self.composer(window, cx))
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .invisible()
+                            .group_drag_over::<ExternalPaths>("drop", |s| s.visible())
+                            .bg(c.panel.opacity(0.88))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(16.))
+                            .text_color(c.accent)
+                            .child(icon("clip", 34., c.accent))
+                            .child("Thả tệp vào đây để gửi"),
+                    ),
             )
-            .when(self.show_members, |d| d.child(self.members_panel(cx)))
+            .when(self.show_members, |d| d.child(self.members_panel(window, cx)))
             .children(menu)
             .children(viewer)
     }

@@ -1,7 +1,7 @@
 //! Local message store. History lives on disk; the UI only ever holds the page it shows.
 
 use crate::{Body, Contact, Conv, Kind, Message, Result, Status, Thread};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, functions::FunctionFlags, params};
 use std::path::{Path, PathBuf};
 
 pub struct Store(Connection);
@@ -20,6 +20,13 @@ CREATE TABLE IF NOT EXISTS msg(
 CREATE UNIQUE INDEX IF NOT EXISTS msg_id ON msg(kind, conv, id) WHERE id > 0;
 CREATE INDEX IF NOT EXISTS msg_cli ON msg(kind, conv, cli);
 CREATE INDEX IF NOT EXISTS msg_ts ON msg(kind, conv, ts, id);
+CREATE INDEX IF NOT EXISTS msg_sending ON msg(status) WHERE status = 0;
+CREATE TABLE IF NOT EXISTS find(row INTEGER PRIMARY KEY, ts INTEGER NOT NULL, text TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS find_add AFTER INSERT ON msg WHEN words(new.body) != '' BEGIN
+  INSERT OR REPLACE INTO find VALUES(new.rowid, new.ts, words(new.body)); END;
+CREATE TRIGGER IF NOT EXISTS find_change AFTER UPDATE OF body, ts ON msg BEGIN
+  INSERT OR REPLACE INTO find VALUES(new.rowid, new.ts, words(new.body)); END;
+CREATE TRIGGER IF NOT EXISTS find_drop AFTER DELETE ON msg BEGIN DELETE FROM find WHERE row = old.rowid; END;
 CREATE TABLE IF NOT EXISTS react(
   kind INTEGER, conv INTEGER, msg INTEGER, uid INTEGER, icon TEXT NOT NULL,
   PRIMARY KEY(kind, conv, msg, uid)) WITHOUT ROWID;
@@ -58,6 +65,9 @@ impl Store {
             "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-1024;
              PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=4194304;",
         )?;
+        db.create_scalar_function("words", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC, |c| {
+            Ok(words(c.get_raw(0).as_str().unwrap_or_default()))
+        })?;
         db.execute_batch(SCHEMA)?;
         repair(&db)?;
         // A send cut off by exit can no longer complete.
@@ -254,8 +264,9 @@ impl Store {
             self.touch(t, m, unread)?;
         } else {
             // Our local placeholder, stored before the echo came, or a message an earlier version could not read.
+            // Every lookup by id says `id > 0`, without which the index on it cannot be used.
             let sql = "UPDATE msg SET body = ?4, type = ?5, quote = COALESCE(quote, ?6)
-                 WHERE kind = ?1 AND conv = ?2 AND id = ?3
+                 WHERE kind = ?1 AND conv = ?2 AND id = ?3 AND id > 0
                  AND (body ->> 'url' LIKE 'local:%' OR body ->> 't' = 'Other')";
             let quote = m.quote.as_ref().map(serde_json::to_string).transpose()?;
             let key = params![t.kind as u8, t.id as i64, m.id as i64, body, m.msg_type, quote];
@@ -337,7 +348,7 @@ impl Store {
     }
 
     pub fn msg(&self, t: Thread, id: u64) -> Result<Option<Message>> {
-        let sql = format!("SELECT {MSG_COLS} FROM msg WHERE kind = ? AND conv = ? AND id = ?");
+        let sql = by_id_sql();
         let row = self
             .0
             .prepare_cached(&sql)?
@@ -365,21 +376,25 @@ impl Store {
 
     /// Marks our messages up to `id` as delivered or seen.
     pub fn receipt(&self, t: Thread, me: u64, id: u64, status: Status) -> Result<()> {
-        let sql = "UPDATE msg SET status = ?5 WHERE kind = ?1 AND conv = ?2 AND sender = ?3 AND status IN (1, 2)
-             AND status < ?5 AND id > 0 AND id <= ?4";
-        self.0.prepare_cached(sql)?.execute(params![t.kind as u8, t.id as i64, me as i64, id as i64, status as u8])?;
+        self.0.prepare_cached(RECEIPT)?.execute(params![
+            t.kind as u8,
+            t.id as i64,
+            me as i64,
+            id as i64,
+            status as u8
+        ])?;
         Ok(())
     }
 
     pub fn recall(&self, t: Thread, id: u64) -> Result<()> {
         let body = serde_json::to_string(&Body::Recalled)?;
         self.0.execute(
-            "UPDATE msg SET body = ?4, quote = NULL WHERE kind = ?1 AND conv = ?2 AND id = ?3",
+            "UPDATE msg SET body = ?4, quote = NULL WHERE kind = ?1 AND conv = ?2 AND id = ?3 AND id > 0",
             params![t.kind as u8, t.id as i64, id as i64, body],
         )?;
         self.0.execute(
             "UPDATE conv SET preview = ?4 WHERE kind = ?1 AND id = ?2 AND last_ts =
-             (SELECT ts FROM msg WHERE kind = ?1 AND conv = ?2 AND id = ?3)",
+             (SELECT ts FROM msg WHERE kind = ?1 AND conv = ?2 AND id = ?3 AND id > 0)",
             params![t.kind as u8, t.id as i64, id as i64, Body::Recalled.preview()],
         )?;
         Ok(())
@@ -407,15 +422,14 @@ impl Store {
 
     /// Newest matches first. `needle` is plain text.
     // shortcut: LIKE scan and ASCII-only case folding, switch to FTS5 past roughly a million messages.
+    /// Newest first, ignoring case and marks.
     pub fn search(&self, needle: &str, limit: u32) -> Result<Vec<(Thread, Message)>> {
-        let like = format!("%{}%", needle.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
         let sql = format!(
-            "SELECT {MSG_COLS}, kind, conv FROM msg
-             WHERE COALESCE(body ->> 'text', body ->> 'name', body ->> 'title', body ->> 'caption') LIKE ? ESCAPE '\\'
-             ORDER BY ts DESC LIMIT ?"
+            "SELECT {MSG_COLS}, kind, conv FROM (SELECT row, ts AS at FROM find WHERE instr(text, ?) ORDER BY at DESC LIMIT ?)
+             JOIN msg ON msg.rowid = row ORDER BY at DESC"
         );
         let mut q = self.0.prepare_cached(&sql)?;
-        let rows = q.query_map(params![like, limit], |r| {
+        let rows = q.query_map(params![crate::fold(needle), limit], |r| {
             Ok((Thread { kind: r.get::<_, u8>(9)?.into(), id: r.get::<_, i64>(10)? as u64 }, msg_row(r)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -453,7 +467,25 @@ fn repair(db: &Connection) -> Result<()> {
         )?;
         db.execute_batch("PRAGMA user_version = 1")?;
     }
+    if done < 2 {
+        // Messages from before they were made searchable without marks.
+        db.execute_batch(
+            "BEGIN; INSERT OR REPLACE INTO find SELECT rowid, ts, words(body) FROM msg WHERE words(body) != '';
+             PRAGMA user_version = 2; COMMIT",
+        )?;
+    }
     Ok(())
+}
+
+/// What of a stored body can be searched for, without case and marks.
+fn words(body: &str) -> String {
+    match serde_json::from_str(body) {
+        Ok(Body::Text { text }) => crate::fold(&text),
+        Ok(Body::Photo { caption, .. }) => crate::fold(&caption),
+        Ok(Body::File { name, .. }) => crate::fold(&name),
+        Ok(Body::Link { title, url, .. }) => crate::fold(&format!("{title} {url}")),
+        _ => String::new(),
+    }
 }
 
 /// Walks back from the newest message; the index on `id` would sort the whole conversation first.
@@ -464,16 +496,31 @@ fn last_incoming_sql() -> String {
     )
 }
 
+fn by_id_sql() -> String {
+    format!("SELECT {MSG_COLS} FROM msg WHERE kind = ? AND conv = ? AND id = ? AND id > 0")
+}
+
+/// shortcut: only the newest 300 messages, so a receipt does not walk a long conversation. Older ones keep an earlier
+/// tick if nobody looked at the chat while 300 messages went by.
+const RECEIPT: &str = "UPDATE msg SET status = ?5 WHERE rowid IN (SELECT rowid FROM msg INDEXED BY msg_ts
+    WHERE kind = ?1 AND conv = ?2 ORDER BY ts DESC, id DESC LIMIT 300)
+    AND sender = ?3 AND status IN (1, 2) AND status < ?5 AND id > 0 AND id <= ?4";
+
 /// Finds a message's other copy. See `repair` for why the index is named.
 const FIND_COPY: &str =
     "SELECT id FROM msg INDEXED BY msg_cli WHERE kind = ?1 AND conv = ?2 AND cli = ?3 AND sender = ?4
     AND id > 0 AND id != ?5 AND (id = cli OR ?5 = cli) LIMIT 1";
 
 const CONV_SELECT: &str = "SELECT v.kind, v.id, COALESCE(c.name, ''), COALESCE(c.avatar, ''), v.preview, v.last_ts,
-    v.unread, v.pinned, v.muted FROM conv v LEFT JOIN contact c ON c.kind = v.kind AND c.id = v.id";
+    v.unread, v.pinned, v.muted, (SELECT sender || ' ' || name FROM msg INDEXED BY msg_ts
+    WHERE kind = v.kind AND conv = v.id ORDER BY ts DESC, id DESC LIMIT 1) FROM conv v LEFT JOIN contact c ON c.kind = v.kind AND c.id = v.id";
 
 fn conv_row(r: &Row) -> rusqlite::Result<Conv> {
+    let last: String = r.get::<_, Option<_>>(9)?.unwrap_or_default();
+    let (from, name) = last.split_once(' ').unwrap_or_default();
     Ok(Conv {
+        last_from: from.parse::<i64>().unwrap_or(0) as u64,
+        last_name: name.into(),
         thread: Thread { kind: r.get::<_, u8>(0)?.into(), id: r.get::<_, i64>(1)? as u64 },
         name: r.get(2)?,
         avatar: r.get(3)?,
@@ -571,6 +618,22 @@ mod tests {
             assert_eq!(page.len(), 1, "echo_first={echo_first}");
             assert_eq!((page[0].id, page[0].status), (9, Status::Sent));
         }
+    }
+
+    #[test]
+    fn search_ignores_marks_and_follows_changes() {
+        let s = store();
+        s.put_msg(T, &msg(1, 1, 10, "Mang theo TÀI LIỆU nhé"), false).unwrap();
+        s.put_msg(T, &msg(2, 2, 30, "tài liệu mới"), false).unwrap();
+        s.put_msg(T, &msg(3, 3, 20, "việc khác 100%"), false).unwrap();
+        let ids = |q: &str| s.search(q, 10).unwrap().iter().map(|h| h.1.id).collect::<Vec<_>>();
+        assert_eq!(ids("tai lieu"), [2, 1]);
+        assert_eq!(ids("Tài Liệu"), [2, 1]);
+        assert_eq!((ids("0%"), ids("_")), (vec![3], vec![]));
+        s.recall(T, 2).unwrap();
+        assert_eq!(ids("tai lieu"), [1]);
+        s.wipe().unwrap();
+        assert!(ids("tai").is_empty());
     }
 
     #[test]
@@ -732,6 +795,11 @@ mod tests {
         assert!(plan(&page).contains("msg_ts") && !plan(&page).contains("TEMP B-TREE"), "{}", plan(&page));
         let last = &last_incoming_sql();
         assert!(plan(last).contains("msg_ts") && !plan(last).contains("TEMP B-TREE"), "{}", plan(last));
+        let by_id = &by_id_sql();
+        assert!(plan(by_id).contains("msg_id (kind=? AND conv=? AND id=?"), "{}", plan(by_id));
+        assert!(!plan(RECEIPT).contains("SCAN msg"), "{}", plan(RECEIPT));
+        let sending = "UPDATE msg SET status = 4 WHERE status = 0";
+        assert!(plan(sending).contains("msg_sending"), "{}", plan(sending));
     }
 
     #[test]

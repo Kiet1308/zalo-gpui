@@ -1,14 +1,14 @@
 //! Window-independent state. It outlives the window so the app can sit in the tray with almost nothing loaded.
 
 use crate::{images, text};
-use gpui::{App, Context, EventEmitter, RenderImage, SharedString, SystemNotification};
+use gpui::{App, Context, EventEmitter, RenderImage, SharedString, SystemNotification, Task};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use zalo_core::{
     Cmd, Contact, Conv, Engine, Event, Kind, Message, Status, Sticker, Thread,
@@ -51,13 +51,35 @@ pub struct Hit {
 
 /// What the open chat needs to hear about.
 pub enum ChatEvent {
-    Page { msgs: Vec<Message>, older: bool, end: bool },
-    Around { msgs: Vec<Message>, focus: u64, more: bool },
-    Message { msg: Message, live: bool },
+    Page {
+        msgs: Vec<Message>,
+        older: bool,
+        end: bool,
+    },
+    /// More at the end of a view that does not reach it.
+    Newer {
+        msgs: Vec<Message>,
+        end: bool,
+    },
+    Around {
+        msgs: Vec<Message>,
+        focus: u64,
+        more: bool,
+    },
+    Message {
+        msg: Message,
+        live: bool,
+    },
     Updated(Message),
-    Sent { cli: u64, id: u64 },
+    Sent {
+        cli: u64,
+        id: u64,
+    },
     Discarded(u64),
-    Receipt { id: u64, status: Status },
+    Receipt {
+        id: u64,
+        status: Status,
+    },
     Typing(String),
     Members(Vec<Contact>),
     Stickers(Vec<Sticker>),
@@ -69,6 +91,8 @@ pub enum Changed {
     Lists,
     /// Downloads and uploads.
     Transfers,
+    /// Something arrived that deserves a sound and a flashing taskbar button.
+    Alert,
     Select(Thread),
     /// Keyboard commands, handled by the window.
     Dismiss,
@@ -172,6 +196,9 @@ pub struct Model {
     pub friends: Vec<Person>,
     pub groups: Vec<Person>,
     pub hits: Vec<Hit>,
+    /// The message search `hits` belong to, and whether it is still running.
+    query: String,
+    pub searching: bool,
     pub open: Option<Thread>,
     pub stickers: HashMap<u64, Option<String>>,
     pub notice: Option<SharedString>,
@@ -184,6 +211,7 @@ pub struct Model {
     pub saved: HashMap<String, PathBuf>,
     /// Where drafts outlive the window, which is gone while the app waits in the tray.
     drafts_file: Option<PathBuf>,
+    saving: Option<Task<()>>,
     /// Conversation to show once the lists are in.
     first: Option<Thread>,
     notice_id: usize,
@@ -196,9 +224,22 @@ fn sort_key(c: &Conv) -> (bool, i64) {
     (!c.pinned, -c.last_ts)
 }
 
-fn row(conv: Conv) -> Row {
+/// Says who wrote the last message, where that is not obvious.
+fn preview(conv: &Conv, me: u64) -> String {
+    if conv.preview.is_empty() {
+        String::new()
+    } else if me != 0 && conv.last_from == me {
+        format!("Bạn: {}", conv.preview)
+    } else if conv.thread.kind == Kind::Group && !conv.last_name.is_empty() {
+        format!("{}: {}", conv.last_name, conv.preview)
+    } else {
+        conv.preview.clone()
+    }
+}
+
+fn row(conv: Conv, me: u64) -> Row {
     let title = if conv.name.is_empty() { format!("Người dùng {}", conv.thread.id) } else { conv.name.clone() };
-    Row { key: text::fold(&title), title: title.into(), preview: conv.preview.clone().into(), conv }
+    Row { key: text::fold(&title), title: title.into(), preview: preview(&conv, me).into(), conv }
 }
 
 fn people(kind: Kind, list: Vec<Contact>) -> Vec<Person> {
@@ -227,6 +268,9 @@ impl Model {
             friends: vec![],
             groups: vec![],
             hits: vec![],
+            query: String::new(),
+            searching: false,
+            saving: None,
             open: None,
             stickers: HashMap::new(),
             notice: None,
@@ -242,12 +286,44 @@ impl Model {
         }
     }
 
-    pub fn keep_draft(&mut self, t: Thread, draft: Draft) {
+    pub fn keep_draft(&mut self, t: Thread, draft: Draft, cx: &mut Context<Self>) {
         if draft.is_empty() {
             self.drafts.remove(&t);
         } else {
             self.drafts.insert(t, draft);
         }
+        // Soon after the typing stops, in case the program never gets to close properly.
+        self.saving = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            this.update(cx, |this, _| this.save_drafts()).ok();
+        }));
+    }
+
+    /// Looks through the messages. An empty query clears the results.
+    pub fn search(&mut self, query: String) {
+        self.searching = !query.is_empty();
+        self.query = query.clone();
+        if query.is_empty() {
+            self.hits.clear();
+        } else {
+            self.send(Cmd::Search(query));
+        }
+    }
+
+    fn notify_away(&self, tag: &str, title: &str, body: String, cx: &mut Context<Self>) {
+        cx.show_system_notification(SystemNotification {
+            tag: tag.to_owned().into(),
+            title: title.to_owned().into(),
+            body: body.into(),
+            actions: vec![],
+        });
+        cx.emit(Changed::Alert);
+    }
+
+    /// The conversation is being read: its notification has served its purpose.
+    pub fn seen(&self, t: Thread, cx: &App) {
+        self.send(Cmd::Seen(t));
+        cx.dismiss_system_notification(&tag(t)).detach();
     }
 
     pub fn save_drafts(&self) {
@@ -325,7 +401,7 @@ impl Model {
         self.open = Some(t);
         self.send(Cmd::Open(t));
         if self.row(t).is_some_and(|r| r.conv.unread > 0) {
-            self.send(Cmd::Seen(t));
+            self.seen(t, cx);
         }
         cx.emit(Changed::Select(t));
         cx.emit(Changed::Lists);
@@ -353,14 +429,23 @@ impl Model {
         let id = self.notice_id;
         cx.emit(Changed::App);
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
-            this.update(cx, |this, cx| {
-                if this.notice_id == id {
-                    this.notice = None;
-                    cx.emit(Changed::App);
+            // The time counts from when somebody can see it.
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let seen = this.update(cx, |this, cx| {
+                    if this.notice_id != id {
+                        return true;
+                    }
+                    if this.window_active {
+                        this.notice = None;
+                        cx.emit(Changed::App);
+                    }
+                    this.window_active
+                });
+                if seen.unwrap_or(true) {
+                    break;
                 }
-            })
-            .ok();
+            }
         })
         .detach();
     }
@@ -374,27 +459,24 @@ impl Model {
     fn upsert(&mut self, c: Conv) {
         self.rows.retain(|r| r.conv.thread != c.thread);
         let at = self.rows.partition_point(|r| sort_key(&r.conv) <= sort_key(&c));
-        self.rows.insert(at, row(c));
+        let me = self.me.as_ref().map_or(0, |m| m.id);
+        self.rows.insert(at, row(c, me));
     }
 
     fn incoming(&mut self, t: Thread, msg: &Message, cx: &mut Context<Self>) {
         if self.me.as_ref().is_some_and(|m| m.id == msg.from) {
             return;
         }
+        // The timeline knows whether the end is in view, and says when it has been read.
         if self.window_active && self.open == Some(t) {
-            return self.send(Cmd::Seen(t));
+            return;
         }
         if self.row(t).is_some_and(|r| r.conv.muted) {
             return;
         }
         let (title, _) = self.describe(t);
-        cx.show_system_notification(SystemNotification {
-            // The tag round-trips the thread when the notification is clicked.
-            tag: tag(t).into(),
-            title,
-            body: notification_text(t, msg).into(),
-            actions: vec![],
-        });
+        // The tag round-trips the thread when the notification is clicked.
+        self.notify_away(&tag(t), &title, notification_text(t, msg), cx);
     }
 
     /// Applies a burst of events with a single refresh of the lists.
@@ -408,6 +490,17 @@ impl Model {
     fn apply(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
             Event::Sync(state) => {
+                // The welcome screen shows the outcome itself.
+                let outcome = match &state {
+                    SyncState::Failed(e) => Some(format!("Chưa đồng bộ được: {e}")),
+                    SyncState::Done { conversations, messages } => {
+                        Some(format!("Đồng bộ xong: {conversations} cuộc trò chuyện, {messages} tin nhắn mới"))
+                    }
+                    _ => None,
+                };
+                if let Some(text) = outcome.filter(|_| self.open.is_some()) {
+                    self.notify_user(text, cx);
+                }
                 self.sync = Some(state);
                 cx.emit(Changed::App);
             }
@@ -420,8 +513,11 @@ impl Model {
                 }
                 self.me = None;
                 self.open = None;
-                self.drafts.clear();
-                self.save_drafts();
+                // A session that ended by itself may well be the same person signing in again.
+                if matches!(self.login, Login::Loading) {
+                    self.drafts.clear();
+                    self.save_drafts();
+                }
                 self.hits.clear();
                 self.friends.clear();
                 self.groups.clear();
@@ -438,6 +534,9 @@ impl Model {
                 cx.emit(Changed::App);
             }
             Event::Me(me) => {
+                if self.me.as_ref().is_some_and(|old| old.id != me.id) {
+                    self.drafts.clear();
+                }
                 self.me = Some(me);
                 self.login = Login::In;
                 cx.emit(Changed::App);
@@ -445,11 +544,25 @@ impl Model {
             Event::Net(net) => {
                 if self.net != net {
                     self.net = net;
+                    match net {
+                        // What failed without a connection gets another chance.
+                        Net::Online => {
+                            self.stickers.retain(|_, url| url.is_some());
+                            images::retry(cx);
+                            cx.emit(Changed::Transfers);
+                        }
+                        Net::Replaced if !self.window_active => {
+                            let body = "Tài khoản vừa được mở ở nơi khác, ở đây tạm dừng nhận tin".to_owned();
+                            self.notify_away("net", "Zalo GPUI", body, cx);
+                        }
+                        _ => {}
+                    }
                     cx.emit(Changed::App);
                 }
             }
             Event::Convs(list) => {
-                self.rows = list.into_iter().map(row).collect();
+                let me = self.me.as_ref().map_or(0, |m| m.id);
+                self.rows = list.into_iter().map(|c| row(c, me)).collect();
                 if let Some(t) = self.first.take_if(|_| !self.rows.is_empty()) {
                     self.select(t, cx);
                 }
@@ -464,12 +577,16 @@ impl Model {
                 self.groups = people(Kind::Group, groups);
                 self.lists_changed = true;
             }
-            Event::Search { hits, .. } => {
+            // An answer to an earlier query.
+            Event::Search { query, .. } if query != self.query => {}
+            Event::Search { query, hits } => {
+                self.searching = false;
                 let list = hits.into_iter().map(|(t, m)| {
+                    let found = text::excerpt(&m.body.preview(), &query);
                     let preview = if t.kind == Kind::Group && !m.from_name.is_empty() {
-                        format!("{}: {}", m.from_name, m.body.preview())
+                        format!("{}: {found}", m.from_name)
                     } else {
-                        m.body.preview()
+                        found
                     };
                     Hit { thread: t, id: m.id, title: self.describe(t).0, preview: preview.into(), ts: m.ts }
                 });
@@ -502,6 +619,12 @@ impl Model {
                 self.saved.insert(url, path);
                 cx.emit(Changed::Transfers);
             }
+            Event::Missed(n) => {
+                if !self.window_active {
+                    self.notify_away("missed", "Zalo GPUI", format!("{n} tin nhắn mới trong lúc mất kết nối"), cx);
+                }
+            }
+            Event::Newer { thread, msgs, end } => self.chat(thread, ChatEvent::Newer { msgs, end }, cx),
             Event::Message { thread, msg, live } => {
                 if live {
                     self.incoming(thread, &msg, cx);
@@ -552,6 +675,28 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previews_say_who() {
+        let mut c = Conv {
+            thread: Thread { kind: Kind::Group, id: 1 },
+            name: "n".into(),
+            avatar: String::new(),
+            preview: "chào".into(),
+            last_from: 7,
+            last_name: "An".into(),
+            last_ts: 1,
+            unread: 0,
+            pinned: false,
+            muted: false,
+        };
+        assert_eq!(preview(&c, 7), "Bạn: chào");
+        assert_eq!(preview(&c, 8), "An: chào");
+        c.thread.kind = Kind::User;
+        assert_eq!(preview(&c, 8), "chào");
+        c.preview.clear();
+        assert_eq!(preview(&c, 7), "");
+    }
 
     #[test]
     fn programs_are_not_started() {
@@ -605,6 +750,8 @@ mod tests {
     #[test]
     fn pinned_first_then_newest() {
         let c = |id, pinned, last_ts| Conv {
+            last_from: 0,
+            last_name: String::new(),
             thread: Thread { kind: Kind::User, id },
             name: String::new(),
             avatar: String::new(),

@@ -27,7 +27,7 @@ impl Glide {
         Some(self.begin(Instant::now()))
     }
 
-    fn add(&mut self, px: f32) {
+    pub fn add(&mut self, px: f32) {
         // Turning the wheel back stops the old motion at once.
         if self.left * px < 0. {
             self.left = 0.;
@@ -35,7 +35,7 @@ impl Glide {
         self.left += px;
     }
 
-    fn begin(&mut self, now: Instant) -> bool {
+    pub fn begin(&mut self, now: Instant) -> bool {
         let idle = self.last.is_none();
         if idle {
             self.last = Some(now);

@@ -8,15 +8,26 @@ use std::{
     io::Cursor,
     rc::Rc,
     sync::Arc,
+    time::{Duration, Instant},
 };
-use zalo_core::Engine;
+use zalo_core::{Cmd, Engine};
 
 /// Decoded pixels kept in RAM. A screen of chat needs a small part of this.
 const BUDGET: usize = 20 << 20;
-/// Parallel loads. A full-size photo can take 40 MB while decoding, so this bounds the peak.
-const PARALLEL: usize = 4;
+/// Larger ones are only ever on screen in the viewer. Counted with the rest, one would push out everything else and
+/// then be pushed out itself, over and over.
+const LARGE: usize = 4 << 20;
+/// The photo in the viewer, as shown and zoomed.
+const LARGE_KEPT: usize = 2;
+/// Loads under way, from disk or the network.
+const PARALLEL: usize = 10;
+/// A full-size photo can take 40 MB while decoding, so this bounds the peak.
+const DECODES: usize = 3;
 /// Waiting loads past this are for rows already scrolled away.
 const QUEUE: usize = 48;
+
+/// A picture that failed is asked for again after this.
+const RETRY: Duration = Duration::from_secs(15);
 
 /// Url and pixel size.
 type Key = u64;
@@ -24,7 +35,7 @@ type Key = u64;
 enum State {
     Waiting(Vec<EntityId>),
     Ready(Arc<RenderImage>, usize),
-    Failed,
+    Failed(Instant),
 }
 
 struct Entry {
@@ -38,6 +49,8 @@ pub struct Images {
     /// Newest last: what the user is looking at now loads first.
     queue: Vec<(Key, String, u32)>,
     running: usize,
+    /// A slot per decode: filled to take one, emptied to give it back.
+    slots: (async_channel::Sender<()>, async_channel::Receiver<()>),
     bytes: usize,
     clock: u64,
 }
@@ -46,7 +59,15 @@ pub struct ImagesHandle(pub Entity<Images>);
 impl Global for ImagesHandle {}
 
 pub fn init(engine: Rc<Engine>, cx: &mut App) {
-    let e = cx.new(|_| Images { engine, map: HashMap::new(), queue: vec![], running: 0, bytes: 0, clock: 0 });
+    let e = cx.new(|_| Images {
+        engine,
+        map: HashMap::new(),
+        queue: vec![],
+        running: 0,
+        slots: async_channel::bounded(DECODES),
+        bytes: 0,
+        clock: 0,
+    });
     cx.set_global(ImagesHandle(e));
 }
 
@@ -86,12 +107,35 @@ pub fn get_file(path: &std::path::Path, px: f32, window: &Window, cx: &mut App) 
     })
 }
 
+/// Gives back what the viewer took, once it is closed.
+pub fn trim(cx: &mut App) {
+    let images = cx.global::<ImagesHandle>().0.clone();
+    images.update(cx, |this, cx| this.trim(0, cx));
+}
+
+/// Forgets failures, so the next view that needs the picture asks again.
+pub fn retry(cx: &mut App) {
+    let images = cx.global::<ImagesHandle>().0.clone();
+    images.update(cx, |this, _| this.map.retain(|_, e| !matches!(e.state, State::Failed(_))));
+}
+
+/// Whether the last attempt at this picture failed.
+pub fn failed(url: &str, px: f32, window: &Window, cx: &App) -> bool {
+    let key = key(url, (px * window.scale_factor()).ceil() as u32);
+    let images = cx.global::<ImagesHandle>().0.read(cx);
+    matches!(images.map.get(&key), Some(Entry { state: State::Failed(_), .. }))
+}
+
+fn key(url: &str, side: u32) -> Key {
+    let mut h = DefaultHasher::new();
+    (url, side).hash(&mut h);
+    h.finish()
+}
+
 impl Images {
     fn get(&mut self, url: &str, side: u32, view: EntityId, cx: &mut Context<Self>) -> Option<Arc<RenderImage>> {
         self.clock += 1;
-        let mut h = DefaultHasher::new();
-        (url, side).hash(&mut h);
-        let key = h.finish();
+        let key = key(url, side);
         if let Some(e) = self.map.get_mut(&key) {
             e.used = self.clock;
             return match &mut e.state {
@@ -102,7 +146,11 @@ impl Images {
                     }
                     None
                 }
-                State::Failed => None,
+                State::Failed(at) if at.elapsed() < RETRY => None,
+                State::Failed(_) => {
+                    self.map.remove(&key);
+                    return self.get(url, side, view, cx);
+                }
             };
         }
         self.map.insert(key, Entry { state: State::Waiting(vec![view]), used: self.clock });
@@ -120,10 +168,20 @@ impl Images {
         while self.running < PARALLEL {
             let Some((key, url, side)) = self.queue.pop() else { return };
             self.running += 1;
-            let rx = self.engine.fetch(url);
+            let rx = self.engine.fetch(url.clone());
+            let (take, give) = self.slots.clone();
             cx.spawn(async move |this, cx| {
                 let image = match rx.await {
-                    Ok(Some(bytes)) => cx.background_spawn(async move { decode(&bytes, side) }).await,
+                    Ok(Some(bytes)) => {
+                        take.send(()).await.ok();
+                        let image = cx.background_spawn(async move { decode(&bytes, side) }).await;
+                        give.try_recv().ok();
+                        if image.is_none() {
+                            // An error page or a damaged file: the next attempt asks the server.
+                            this.update(cx, |this, _| this.engine.send(Cmd::Forget(url))).ok();
+                        }
+                        image
+                    }
                     _ => None,
                 };
                 this.update(cx, |this, cx| {
@@ -140,33 +198,57 @@ impl Images {
     fn loaded(&mut self, key: Key, image: Option<(RenderImage, usize)>, cx: &mut Context<Self>) {
         // Dropped from the queue while it was loading.
         let Some(e) = self.map.get_mut(&key) else { return };
-        let State::Waiting(views) = std::mem::replace(&mut e.state, State::Failed) else { return };
+        let State::Waiting(views) = std::mem::replace(&mut e.state, State::Failed(Instant::now())) else { return };
         let Some((img, bytes)) = image else { return };
         e.state = State::Ready(Arc::new(img), bytes);
-        self.bytes += bytes;
         for v in views {
             App::notify(cx, v);
         }
+        if bytes > LARGE {
+            return self.trim(LARGE_KEPT, cx);
+        }
+        self.bytes += bytes;
         if self.bytes > BUDGET {
             self.evict(cx);
         }
     }
 
     fn evict(&mut self, cx: &mut Context<Self>) {
-        let ready = self.map.iter().filter(|(_, e)| matches!(e.state, State::Ready(..)));
-        let mut ready: Vec<_> = ready.map(|(k, e)| (e.used, *k)).collect();
+        let mut ready = self.ready(|bytes| bytes <= LARGE);
         ready.sort_unstable();
         for (_, key) in ready {
             if self.bytes <= BUDGET * 3 / 4 {
                 break;
             }
-            if let Some(Entry { state: State::Ready(img, bytes), .. }) = self.map.remove(&key) {
-                self.bytes -= bytes;
-                cx.drop_image(img, None);
-            }
+            self.remove(key, cx);
         }
         // Cached views replay old draw calls, which may point at the atlas tiles just freed.
         cx.refresh_windows();
+    }
+
+    /// Drops all but the last `keep` large pictures.
+    fn trim(&mut self, keep: usize, cx: &mut Context<Self>) {
+        let mut large = self.ready(|bytes| bytes > LARGE);
+        if large.len() > keep {
+            large.sort_unstable();
+            large.truncate(large.len() - keep);
+            large.into_iter().for_each(|(_, key)| self.remove(key, cx));
+            cx.refresh_windows();
+        }
+    }
+
+    fn ready(&self, wanted: impl Fn(usize) -> bool) -> Vec<(u64, Key)> {
+        let hit = |e: &Entry| matches!(e.state, State::Ready(_, bytes) if wanted(bytes));
+        self.map.iter().filter(|(_, e)| hit(e)).map(|(k, e)| (e.used, *k)).collect()
+    }
+
+    fn remove(&mut self, key: Key, cx: &mut Context<Self>) {
+        if let Some(Entry { state: State::Ready(img, bytes), .. }) = self.map.remove(&key) {
+            if bytes <= LARGE {
+                self.bytes -= bytes;
+            }
+            cx.drop_image(img, None);
+        }
     }
 }
 

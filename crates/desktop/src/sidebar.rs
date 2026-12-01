@@ -8,11 +8,11 @@ use crate::{
 };
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, HighlightStyle, MouseButton, MouseDownEvent, ObjectFit, Pixels,
-    Point, ScrollEvent, SharedString, StyledText, Subscription, Task, UniformListScrollHandle, Window, anchored,
-    deferred, div, img, prelude::*, px, relative, uniform_list,
+    Point, ScrollEvent, ScrollStrategy, SharedString, StyledText, Subscription, Task, UniformListScrollHandle, Window,
+    anchored, deferred, div, img, prelude::*, px, relative, uniform_list,
 };
 use gpui_base::Scrollbar;
-use gpui_base::input::{Input, InputEvent, InputState};
+use gpui_base::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use std::{
     collections::HashSet,
     time::{Duration, Instant},
@@ -43,6 +43,8 @@ pub struct Sidebar {
     /// Second chip of the tab: unread only, or groups.
     second: bool,
     query: String,
+    /// Row the keyboard is on while searching.
+    pick: usize,
     items: Vec<Item>,
     pub scroll: UniformListScrollHandle,
     glide: Glide,
@@ -92,10 +94,10 @@ impl Sidebar {
                     this.rebuild(cx);
                 }
             }),
-            cx.subscribe(&search, |this, _, e: &InputEvent, cx| {
-                if matches!(e, InputEvent::Change) {
-                    this.query_changed(cx);
-                }
+            cx.subscribe(&search, |this, _, e: &InputEvent, cx| match e {
+                InputEvent::Change => this.query_changed(cx),
+                InputEvent::PressEnter { .. } => this.open_row(this.pick, cx),
+                _ => {}
             }),
         ];
         let mut this = Self {
@@ -104,6 +106,7 @@ impl Sidebar {
             tab: Tab::Chats,
             second: false,
             query: String::new(),
+            pick: 0,
             items: vec![],
             scroll: UniformListScrollHandle::new(),
             glide: Glide::default(),
@@ -119,14 +122,53 @@ impl Sidebar {
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().trim().to_owned();
-        self.model.update(cx, |m, _| m.hits.clear());
+        let long = query.chars().count() >= 2;
+        self.model.update(cx, |m, _| {
+            m.search(String::new());
+            m.searching = long;
+        });
+        self.pick = 0;
+        self.rewind();
         self.rebuild(cx);
-        self.debounce = (query.chars().count() >= 2).then(|| {
+        self.debounce = long.then(|| {
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
-                this.update(cx, |this, cx| this.model.read(cx).send(Cmd::Search(query))).ok();
+                this.update(cx, |this, cx| this.model.update(cx, |m, _| m.search(query))).ok();
             })
         });
+    }
+
+    fn rewind(&mut self) {
+        self.glide.stop();
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    fn thread_at(&self, ix: usize, cx: &App) -> Option<(Thread, u64)> {
+        let m = self.model.read(cx);
+        match *self.items.get(ix)? {
+            Item::Conv(i) => Some((m.rows.get(i)?.conv.thread, 0)),
+            Item::Friend(i) => Some((m.friends.get(i)?.thread, 0)),
+            Item::Group(i) => Some((m.groups.get(i)?.thread, 0)),
+            Item::Hit(i) => m.hits.get(i).map(|h| (h.thread, h.id)),
+        }
+    }
+
+    fn open_row(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some((thread, hit)) = self.thread_at(ix, cx) {
+            self.model.update(cx, |m, cx| match hit {
+                0 => m.select(thread, cx),
+                id => m.select_at(thread, id, cx),
+            });
+        }
+    }
+
+    /// Up and down in the list while the search box has the keyboard.
+    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let last = self.items.len().saturating_sub(1);
+        self.pick = self.pick.saturating_add_signed(by).min(last);
+        self.scroll.scroll_to_item(self.pick, ScrollStrategy::Nearest);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -136,7 +178,9 @@ impl Sidebar {
         if query.is_empty() {
             match self.tab {
                 Tab::Chats => {
-                    let wanted = |i: &usize| !self.second || m.rows[*i].conv.unread > 0;
+                    // The open one stays, so the list does not move under the mouse when it is read.
+                    let open = |i: &usize| m.open == Some(m.rows[*i].conv.thread);
+                    let wanted = |i: &usize| !self.second || m.rows[*i].conv.unread > 0 || open(i);
                     self.items.extend((0..m.rows.len()).filter(wanted).map(Item::Conv));
                 }
                 Tab::People if self.second => self.items.extend((0..m.groups.len()).map(Item::Group)),
@@ -251,12 +295,8 @@ impl Sidebar {
             .cursor_pointer()
             .when(open, |d| d.bg(c.selected))
             .when(!open, |d| d.hover(|s| s.bg(c.hover)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.model.update(cx, |m, cx| match hit {
-                    0 => m.select(thread, cx),
-                    id => m.select_at(thread, id, cx),
-                });
-            }))
+            .when(!open && !self.query.is_empty() && ix == self.pick, |d| d.bg(c.hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_row(ix, cx)))
             .when(matches!(item, Item::Conv(_)), |d| {
                 d.on_mouse_down(
                     MouseButton::Right,
@@ -414,6 +454,7 @@ impl Sidebar {
                 .when(!on, |d| d.text_color(c.muted).hover(|s| s.bg(c.hover)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.second = i == 1;
+                    this.rewind();
                     this.rebuild(cx);
                 }))
                 .child(label)
@@ -561,6 +602,7 @@ impl Sidebar {
                 this.second = false;
                 this.confirm_exit = false;
                 this.show_settings = false;
+                this.rewind();
                 this.rebuild(cx);
             }))
             .child(icon(name, 22., c.rail_text))
@@ -605,6 +647,7 @@ impl Render for Sidebar {
         let on_rail = Colors { accent: c.rail_text, ..c };
         let searching = !self.search.read(cx).value().is_empty();
         let empty = match (searching, self.tab) {
+            (true, _) if self.model.read(cx).searching => "Đang tìm…",
             (true, _) => "Không tìm thấy kết quả",
             (false, Tab::Chats) if self.second => "Không có tin chưa đọc",
             (false, Tab::Chats) => "Chưa có cuộc trò chuyện",
@@ -673,7 +716,14 @@ impl Render for Sidebar {
                                 .bg(c.bg)
                                 .text_size(px(13.))
                                 .child(icon("search", 15., c.muted))
-                                .child(div().flex_1().min_w_0().child(Input::new(&self.search))),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
+                                        .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
+                                        .child(Input::new(&self.search)),
+                                ),
                         ),
                     )
                     .children(strip)

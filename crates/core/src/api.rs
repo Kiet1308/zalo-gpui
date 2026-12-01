@@ -17,6 +17,9 @@ pub struct Api {
     pub acc: std::sync::Arc<Account>,
 }
 
+/// Parts of one file on their way at the same time, as other clients do it.
+const CHUNKS: u64 = 3;
+
 /// A photo's place among those sent together, which receivers see as one grid.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Album {
@@ -323,24 +326,33 @@ impl Api {
         let mut hash = <md5::Md5 as md5::Digest>::new();
         let mut reply = Value::Null;
         progress(0, size);
-        for chunk in 1..=chunks {
-            let mut buf = Vec::new();
-            (&mut file).take(self.acc.chunk as u64).read_to_end(&mut buf)?;
-            md5::Digest::update(&mut hash, &buf);
-            let mut p = json!({ "totalChunk": chunks, "fileName": name, "clientId": cli, "totalSize": size,
-                "imei": &*self.client.imei, "isE2EE": 0, "jxl": 0, "chunkId": chunk });
-            p[key] = id.clone();
-            let sealed = self.seal(&p)?;
-            let url = self.client.url(&base, &[("type", if group { "11" } else { "2" }), ("params", &sealed)])?;
-            let part = Part::bytes(buf).file_name(name.clone()).mime_str("application/octet-stream")?;
-            let req = self.client.http.post(url).timeout(Duration::from_secs(300));
-            let res = req.multipart(Form::new().part("chunkContent", part)).send().await?;
-            let v = open(&self.acc.secret, &res.error_for_status()?.bytes().await?)?;
-            let done = |k: &str| !v[k].is_null() && str_of(&v[k]) != "-1";
-            if done("photoId") || done("fileId") {
+        let mut sent = 0;
+        for first in (1..=chunks).step_by(CHUNKS as usize) {
+            let mut group_of = vec![];
+            for chunk in first..=chunks.min(first + CHUNKS - 1) {
+                let mut buf = Vec::new();
+                (&mut file).take(self.acc.chunk as u64).read_to_end(&mut buf)?;
+                md5::Digest::update(&mut hash, &buf);
+                sent += buf.len() as u64;
+                let mut p = json!({ "totalChunk": chunks, "fileName": name, "clientId": cli, "totalSize": size,
+                    "imei": &*self.client.imei, "isE2EE": 0, "jxl": 0, "chunkId": chunk });
+                p[key] = id.clone();
+                let sealed = self.seal(&p)?;
+                let url = self.client.url(&base, &[("type", if group { "11" } else { "2" }), ("params", &sealed)])?;
+                let part = Part::bytes(buf).file_name(name.clone()).mime_str("application/octet-stream")?;
+                let req = self.client.http.post(url).timeout(Duration::from_secs(300));
+                let req = req.multipart(Form::new().part("chunkContent", part));
+                group_of.push(async move {
+                    let res = req.send().await?.error_for_status()?;
+                    open(&self.acc.secret, &res.bytes().await?)
+                });
+            }
+            let done = |v: &Value, k: &str| !v[k].is_null() && str_of(&v[k]) != "-1";
+            let answers = futures_util::future::try_join_all(group_of).await?;
+            if let Some(v) = answers.into_iter().find(|v| done(v, "photoId") || done(v, "fileId")) {
                 reply = v;
             }
-            progress(size.min(chunk * self.acc.chunk as u64), size);
+            progress(sent, size);
         }
         if reply.is_null() {
             return Err(Error::Other("Máy chủ không xác nhận tệp tải lên".into()));

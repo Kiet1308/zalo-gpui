@@ -3,10 +3,8 @@
 use chrono::{DateTime, Datelike, FixedOffset, Local, Offset, TimeZone, Utc};
 use std::{cell::Cell, ops::Range};
 
-/// Lowercases and strips Vietnamese marks, so "dang" finds "Đặng".
-pub fn fold(s: &str) -> String {
-    s.chars().flat_map(char::to_lowercase).filter_map(fold_char).collect()
-}
+pub use zalo_core::fold;
+use zalo_core::fold_char;
 
 /// Where `query` (already folded) occurs in `text`, ignoring case and marks.
 pub fn find_folded(text: &str, query: &str) -> Option<Range<usize>> {
@@ -21,25 +19,6 @@ pub fn find_folded(text: &str, query: &str) -> Option<Range<usize>> {
     let query: Vec<char> = query.chars().collect();
     let at = chars.windows(query.len()).position(|w| w.iter().map(|x| x.0).eq(query.iter().copied()))?;
     Some(chars[at].1..chars[at + query.len() - 1].2)
-}
-
-fn fold_char(c: char) -> Option<char> {
-    Some(match c {
-        'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' => {
-            'a'
-        }
-        'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
-        'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
-        'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ' | 'ở' | 'ỡ' | 'ợ' => {
-            'o'
-        }
-        'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
-        'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
-        'đ' => 'd',
-        // Combining marks from decomposed input.
-        '\u{300}'..='\u{36f}' => return None,
-        c => c,
-    })
 }
 
 /// Byte ranges of web links.
@@ -147,6 +126,26 @@ pub fn initials(name: &str) -> String {
     first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
 }
 
+/// The text from shortly before its first match on, so the match is in view.
+pub fn excerpt(text: &str, query: &str) -> String {
+    let text = text.replace('\n', " ");
+    let at = find_folded(&text, &fold(query)).map_or(0, |r| r.start);
+    let before = text[..at].chars().count();
+    if before <= 20 {
+        return text;
+    }
+    format!("…{}", text.chars().skip(before - 12).collect::<String>())
+}
+
+/// Name for a saved photo, with the kind its address tells.
+pub fn photo_name(url: &str, id: u64) -> String {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let ext = path.rsplit('.').next().unwrap_or_default().to_lowercase();
+    // JPEG XL is fetched as JPEG.
+    let ext = if ["png", "gif", "webp"].contains(&ext.as_str()) { &ext } else { "jpg" };
+    format!("zalo-{id}.{ext}")
+}
+
 /// Length as the server counts it.
 pub fn length(s: &str) -> usize {
     s.encode_utf16().count()
@@ -213,6 +212,22 @@ mod tests {
         assert_eq!(got, ["https://a.vn/x?y=1", "www.example.com"]);
         assert_eq!(href("www.example.com"), "https://www.example.com");
         assert!(links("không có gì").is_empty());
+    }
+
+    #[test]
+    fn photo_names() {
+        assert_eq!(photo_name("https://a/b/c.PNG?x=1.gif", 5), "zalo-5.png");
+        assert_eq!(photo_name("https://a/jxl/c.jxl", 5), "zalo-5.jpg");
+        assert_eq!(photo_name("https://a/b", 5), "zalo-5.jpg");
+    }
+
+    #[test]
+    fn excerpts_show_the_match() {
+        assert_eq!(excerpt("ngắn\ngọn", "gọn"), "ngắn gọn");
+        let long = format!("{} tài liệu cuối", "chữ ".repeat(30));
+        let cut = excerpt(&long, "LIEU");
+        assert!(cut.starts_with('…') && cut.contains("tài liệu cuối") && cut.chars().count() < 40, "{cut}");
+        assert_eq!(excerpt("không có", "xyz"), "không có");
     }
 
     #[test]

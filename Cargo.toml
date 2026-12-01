@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/core", "crates/desktop"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,3 +23,7 @@ incremental = true
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Sleeps while nothing changes instead of repainting at every vsync. Changes are marked `zalo-gpui`.
+[patch.crates-io]
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }

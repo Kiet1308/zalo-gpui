@@ -1,7 +1,7 @@
 //! Preferences of this machine, kept in a small file next to the data.
 
 use crate::{model::data_dir, theme};
-use gpui::{App, Bounds, Global, Pixels, Window, WindowAppearance, WindowBounds, point, px, size};
+use gpui::{App, Bounds, DisplayId, Global, Pixels, Window, WindowAppearance, WindowBounds, point, px, size};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
@@ -60,17 +60,50 @@ pub fn apply_theme(window: &Window, cx: &mut App) {
     dark_title_bar(window, matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark));
 }
 
+#[cfg(windows)]
+fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as _),
+        _ => None,
+    }
+}
+
+/// The system's message sound and a flashing taskbar button.
+#[cfg(windows)]
+pub fn alert(window: &Window) {
+    use windows_sys::Win32::{
+        Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT},
+        UI::WindowsAndMessaging::{FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx},
+    };
+    let Some(hwnd) = hwnd(window) else { return };
+    let flash = FLASHWINFO {
+        cbSize: size_of::<FLASHWINFO>() as u32,
+        hwnd,
+        dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+        uCount: 3,
+        dwTimeout: 0,
+    };
+    // SAFETY: the window is alive, the structure is complete and the sound name is a static string.
+    unsafe {
+        FlashWindowEx(&flash);
+        PlaySoundW(
+            windows_sys::core::w!("Notification.IM"),
+            std::ptr::null_mut(),
+            SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
+        );
+    }
+}
+
 /// The system draws the title bar, so it has to be told when the theme is not the system's own.
 #[cfg(windows)]
 fn dark_title_bar(window: &Window, dark: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::{
         Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
         UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, WM_NCACTIVATE},
     };
-    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
-    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
-    let (hwnd, on) = (h.hwnd.get() as _, dark as i32);
+    let Some(hwnd) = hwnd(window) else { return };
+    let on = dark as i32;
     // SAFETY: the window is alive for the duration of the calls and the attribute is a 4 byte BOOL.
     unsafe {
         DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&raw const on).cast(), 4);
@@ -100,6 +133,12 @@ pub fn window_bounds(cx: &App) -> WindowBounds {
     let visible = saved.filter(|b| cx.displays().iter().any(|d| on_screen(b, &d.bounds())));
     let b = visible.unwrap_or_else(|| Bounds::centered(None, size(px(1120.), px(740.)), cx));
     if s.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }
+}
+
+/// The screen that holds the middle of the window; without it the window opens on the main one.
+pub fn display(bounds: &WindowBounds, cx: &App) -> Option<DisplayId> {
+    let center = bounds.get_bounds().center();
+    cx.displays().iter().find(|d| d.bounds().contains(&center)).map(|d| d.id())
 }
 
 /// Enough of the title bar has to be reachable to drag the window back.

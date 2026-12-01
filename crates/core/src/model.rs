@@ -37,6 +37,9 @@ pub struct Conv {
     pub name: String,
     pub avatar: String,
     pub preview: String,
+    /// Who the preview is from.
+    pub last_from: u64,
+    pub last_name: String,
     pub last_ts: i64,
     pub unread: u32,
     pub pinned: bool,

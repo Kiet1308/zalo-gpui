@@ -46,6 +46,8 @@ fn main() {
     #[cfg(windows)]
     if has("--tray") {
         if let Some(thread) = tray::background(&engine) {
+            // Back to the conversation that was open when the window was closed.
+            let thread = thread.or_else(|| tray::open_argument(&args));
             let mut args = vec!["--handoff".to_owned()];
             if let Some(t) = thread {
                 args.extend(["--open".to_owned(), model::tag(t)]);
@@ -102,8 +104,8 @@ fn main() {
 
         let m = model.clone();
         cx.on_system_notification_response(move |r, cx| {
+            show(cx);
             if let Some(t) = model::thread_of_tag(&r.tag) {
-                show(cx);
                 m.update(cx, |m, cx| m.select(t, cx));
             }
         });
@@ -113,17 +115,31 @@ fn main() {
         cx.on_window_closed(move |cx, _| {
             // Signed out there is nothing to wait for, so closing ends the program.
             let stay = stay && matches!(m.read(cx).login, Login::In);
-            m.read(cx).save_drafts();
             #[cfg(windows)]
             {
                 tray::remove_icon();
                 if stay {
-                    tray::relaunch(&["--tray".into(), "--handoff".into()]);
+                    let mut args = vec!["--tray".to_owned(), "--handoff".into()];
+                    if let Some(t) = m.read(cx).open {
+                        args.extend(["--open".into(), model::tag(t)]);
+                    }
+                    tray::relaunch(&args);
                 }
             }
             #[cfg(not(windows))]
             let _ = stay;
             cx.quit();
+        })
+        .detach();
+
+        // Runs however the program ends, also when Windows shuts down.
+        let m = model.clone();
+        cx.on_app_quit(move |cx| {
+            m.read(cx).save_drafts();
+            if let Some(w) = cx.windows().first().copied() {
+                w.update(cx, |_, window, cx| settings::remember_window(window, cx)).ok();
+            }
+            async {}
         })
         .detach();
 
@@ -135,9 +151,9 @@ fn main() {
                 while let Ok(e) = tray.recv().await {
                     cx.update(|cx| match e {
                         tray::TrayEvent::Open | tray::TrayEvent::OpenLast => show(cx),
+                        tray::TrayEvent::Wake => m.read(cx).send(zalo_core::Cmd::Reconnect),
                         tray::TrayEvent::Quit => {
                             tray::remove_icon();
-                            m.read(cx).save_drafts();
                             cx.quit();
                         }
                     });
@@ -158,8 +174,10 @@ fn show(cx: &mut App) {
 }
 
 fn open_window(model: &Entity<Model>, cx: &mut App) {
+    let bounds = settings::window_bounds(cx);
     let options = WindowOptions {
-        window_bounds: Some(settings::window_bounds(cx)),
+        display_id: settings::display(&bounds, cx),
+        window_bounds: Some(bounds),
         window_min_size: Some(size(px(720.), px(480.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Zalo GPUI".into()),

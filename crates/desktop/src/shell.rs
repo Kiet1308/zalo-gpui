@@ -8,10 +8,10 @@ use crate::{
     theme::{Colors, appear, colors, icon},
 };
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, ObjectFit, SharedString, StyleRefinement, Subscription, Window,
-    WindowControlArea, div, img, prelude::*, px, relative,
+    AnyElement, ClipboardItem, Context, Entity, Focusable, FontWeight, ObjectFit, SharedString, StyleRefinement,
+    Subscription, Window, WindowControlArea, div, img, prelude::*, px, relative,
 };
-use gpui_base::TextSelectionLayer;
+use gpui_base::{TextSelection, TextSelectionLayer, input::Copy};
 use zalo_core::{
     Cmd,
     engine::{Net, SyncState},
@@ -57,7 +57,10 @@ impl Shell {
                 }
                 Changed::Dismiss => {
                     let chat = this.chat.clone();
-                    if !chat.as_ref().is_some_and(|chat| chat.update(cx, |chat, cx| chat.dismiss(cx))) {
+                    let searching = this.sidebar.read(cx).search.focus_handle(cx).is_focused(window);
+                    let done = searching && this.sidebar.update(cx, |s, cx| s.dismiss(window, cx));
+                    let done = done || chat.as_ref().is_some_and(|c| c.update(cx, |c, cx| c.dismiss(cx)));
+                    if !done && !searching {
                         this.sidebar.update(cx, |s, cx| s.dismiss(window, cx));
                     }
                     if let Some(chat) = chat {
@@ -68,14 +71,15 @@ impl Shell {
                     let search = this.sidebar.read(cx).search.clone();
                     search.update(cx, |s, cx| s.focus(window, cx));
                 }
+                Changed::Alert => alert(window),
                 Changed::Chat(..) | Changed::Transfers => {}
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();
-                this.model.update(cx, |m, _| {
+                this.model.update(cx, |m, cx| {
                     m.window_active = active;
                     if let Some(t) = m.open.filter(|t| active && m.row(*t).is_some_and(|r| r.conv.unread > 0)) {
-                        m.send(Cmd::Seen(t));
+                        m.seen(t, cx);
                     }
                 });
             }),
@@ -292,9 +296,9 @@ impl Shell {
         let c = colors(cx);
         let (text, action) = match self.model.read(cx).net {
             Net::Online => return None,
-            Net::Offline => ("Chế độ ngoại tuyến: chỉ xem dữ liệu trên máy", false),
-            Net::Connecting => ("Đang kết nối…", false),
-            Net::Replaced => ("Tài khoản đang mở ở một phiên Zalo Web khác.", true),
+            Net::Offline => ("Chế độ ngoại tuyến: chỉ xem dữ liệu trên máy", None),
+            Net::Connecting => ("Đang kết nối…", Some("Thử lại ngay")),
+            Net::Replaced => ("Tài khoản đang mở ở một phiên Zalo Web khác.", Some("Dùng ở đây")),
         };
         Some(
             div()
@@ -308,7 +312,7 @@ impl Shell {
                 .bg(c.accent.opacity(0.14))
                 .text_size(px(12.))
                 .child(text)
-                .when(action, |d| {
+                .when_some(action, |d, label| {
                     d.child(
                         div()
                             .id("reconnect")
@@ -316,7 +320,7 @@ impl Shell {
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| this.model.read(cx).send(Cmd::Reconnect)))
-                            .child("Dùng ở đây"),
+                            .child(label),
                     )
                 })
                 .into_any_element(),
@@ -345,6 +349,15 @@ fn warm_up(c: &Colors) -> AnyElement {
 fn title(unread: u32, window: &mut Window) {
     let t = if unread > 0 { format!("({unread}) Zalo GPUI") } else { "Zalo GPUI".into() };
     window.set_window_title(&t);
+    #[cfg(windows)]
+    crate::tray::unread(unread);
+}
+
+fn alert(window: &Window) {
+    #[cfg(windows)]
+    settings::alert(window);
+    #[cfg(not(windows))]
+    let _ = window;
 }
 
 impl Render for Shell {
@@ -362,6 +375,13 @@ impl Render for Shell {
             .bg(c.bg)
             .text_color(c.text)
             .text_size(px(14.))
+            // Ctrl+C reaches this when no input has anything selected.
+            .on_action(|_: &Copy, window, cx| {
+                let text = TextSelection::selected_text(window, cx).trim().to_owned();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            })
             .child(TextSelectionLayer)
             .child(bar);
         let base = if signed_in {

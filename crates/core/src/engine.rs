@@ -13,6 +13,7 @@ use crate::{
     str_of, sync, unwrap_json,
     vault::{self, Session},
 };
+use futures_util::StreamExt;
 use serde_json::Value;
 use std::{
     cell::{Cell, RefCell},
@@ -52,7 +53,8 @@ pub enum Cmd {
     },
     SendFiles(Thread, Vec<PathBuf>),
     SendSticker(Thread, Sticker),
-    Retry(Thread, u64),
+    /// The mentions are those of the text being sent again.
+    Retry(Thread, u64, Vec<(u64, usize, usize)>),
     Discard(Thread, u64),
     /// Empty code clears the reaction.
     React(Thread, u64, &'static str),
@@ -60,6 +62,8 @@ pub enum Cmd {
     Typing(Thread),
     Seen(Thread),
     Members(u64),
+    /// What follows the message at this time, for a view that does not reach the end.
+    Newer(Thread, i64, u64),
     /// Shows the history around one message.
     Jump(Thread, u64),
     /// Copies recent history from the phone.
@@ -70,6 +74,8 @@ pub enum Cmd {
     Stickers(String),
     StickerUrl(u64),
     Fetch(String, oneshot::Sender<Option<Vec<u8>>>),
+    /// The cached copy turned out to be useless.
+    Forget(String),
     Download {
         url: String,
         name: String,
@@ -178,6 +184,13 @@ pub enum Event {
     },
     /// A transfer ended without a file to show for it: an upload, a failure or a cancelled download.
     Stopped(String),
+    Newer {
+        thread: Thread,
+        msgs: Vec<Message>,
+        end: bool,
+    },
+    /// New messages that came while we were not connected.
+    Missed(u32),
     Downloaded {
         url: String,
         path: PathBuf,
@@ -254,6 +267,7 @@ struct Ctx {
     media: reqwest::Client,
     /// Running downloads; dropping the sender cancels one.
     downloads: RefCell<HashMap<String, oneshot::Sender<()>>>,
+    texts: tokio::sync::Mutex<()>,
     media_slots: Semaphore,
     reconnect: Notify,
 }
@@ -272,8 +286,8 @@ async fn run(
         .referer(false)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(2)
-        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(90))
         .redirect(reqwest::redirect::Policy::custom(|a| {
             if a.previous().len() < 4 && media_allowed(a.url()) { a.follow() } else { a.stop() }
         }))
@@ -285,29 +299,7 @@ async fn run(
             return;
         }
     };
-    let cx = Rc::new(Ctx {
-        dir,
-        store,
-        events,
-        api: RefCell::default(),
-        writer: Default::default(),
-        me: Cell::new(0),
-        last_cli: Cell::new(0),
-        waiting: RefCell::default(),
-        finished: RefCell::default(),
-        requests: RefCell::default(),
-        request_id: Cell::new(0),
-        sync_events: RefCell::default(),
-        drained: RefCell::default(),
-        archive: RefCell::default(),
-        unknown: RefCell::default(),
-        lookup: Notify::new(),
-        session: RefCell::default(),
-        media,
-        downloads: RefCell::default(),
-        media_slots: Semaphore::new(6),
-        reconnect: Notify::new(),
-    });
+    let cx = Rc::new(Ctx::new(dir, store, events, media));
 
     match vault::load(&cx.session_path()) {
         _ if offline => {
@@ -350,15 +342,23 @@ async fn run(
             }
             cmd => {
                 let cx = cx.clone();
+                // Nobody asked for these, so nobody is told.
+                let silent = matches!(cmd, Cmd::Open(_) | Cmd::Members(_) | Cmd::StickerUrl(_) | Cmd::Seen(_));
                 spawn_local(async move {
                     if let Err(e) = cx.handle(cmd).await {
-                        crate::log::write(format!("command failed: {e}"));
-                        cx.emit(Event::Notice(e.to_string()));
+                        quiet(&e);
+                        if !silent {
+                            cx.emit(Event::Notice(e.to_string()));
+                        }
                     }
                 });
             }
         }
     }
+}
+
+fn quiet(e: &Error) {
+    crate::log::write(format!("command failed: {e}"));
 }
 
 /// Media urls come from other users, so they may only point at Zalo's own CDNs over https.
@@ -377,7 +377,19 @@ fn as_jpeg(url: &str) -> String {
     url.replace("/jxl/", "/jpg/").replace(".jxl", ".jpg")
 }
 
-/// Deletes the least recently written cache files until the directory fits.
+/// Reading a file marks it as used now and then, since `prune` goes by that time.
+fn read_cached(path: &Path) -> Option<Vec<u8>> {
+    let data = std::fs::read(path).ok()?;
+    let old = path.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+    if old.is_some_and(|age| age > Duration::from_secs(86_400))
+        && let Ok(f) = std::fs::File::options().write(true).open(path)
+    {
+        let _ = f.set_modified(std::time::SystemTime::now());
+    }
+    Some(data)
+}
+
+/// Deletes the least recently used cache files until the directory fits.
 fn prune(dir: &Path, limit: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let mut files: Vec<_> = entries
@@ -464,20 +476,8 @@ async fn login(cx: Shared) {
 
 /// Opens the session, retrying for as long as the network is the problem.
 async fn resume(cx: Shared, session: Session) {
-    let mut delay = 1;
-    loop {
-        cx.emit(Event::Net(Net::Connecting));
-        match cx.sign_in(&session).await {
-            Ok(()) => break,
-            Err(Error::Http(e)) if e.status().is_none() => {
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-                delay = (delay * 2).min(60);
-            }
-            Err(e) => {
-                crate::log::write(format!("sign in failed: {e}"));
-                return cx.emit(Event::NeedLogin(Some(e.to_string())));
-            }
-        }
+    if !sign_in(&cx, &session).await {
+        return;
     }
     let sync = cx.clone();
     let h = spawn_local(async move {
@@ -496,20 +496,54 @@ async fn resume(cx: Shared, session: Session) {
         }
     });
     cx.session.borrow_mut().push(h.abort_handle());
-    sockets(cx).await;
+    loop {
+        sockets(&cx).await;
+        // Taken over by another session and wanted back: that session may have ended this one.
+        if !sign_in(&cx, &session).await {
+            return;
+        }
+    }
 }
 
-async fn sockets(cx: Shared) {
+/// Keeps trying until Zalo answers. Returns false when the answer is that the session is over.
+async fn sign_in(cx: &Shared, session: &Session) -> bool {
+    let mut delay = 1;
+    loop {
+        cx.emit(Event::Net(Net::Connecting));
+        match cx.sign_in(session).await {
+            Ok(()) => return true,
+            // Also an error page of some server in between: no reason to ask for a new sign-in.
+            Err(e @ (Error::Http(_) | Error::Json(_))) => {
+                crate::log::write(format!("sign in: {e}"));
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    _ = cx.reconnect.notified() => {}
+                }
+                delay = (delay * 2).min(60);
+            }
+            Err(e) => {
+                crate::log::write(format!("sign in failed: {e}"));
+                cx.emit(Event::NeedLogin(Some(e.to_string())));
+                return false;
+            }
+        }
+    }
+}
+
+/// Keeps the connection up. Returns when another session took over and the user wants it back.
+async fn sockets(cx: &Shared) {
     let Some(api) = cx.api() else { return };
     let mut attempt = 0usize;
     loop {
         cx.emit(Event::Net(Net::Connecting));
         let endpoints = &api.acc.sockets;
         let Some(endpoint) = endpoints.get(attempt % endpoints.len().max(1)) else {
-            return cx.emit(Event::Notice("Máy chủ không cung cấp kênh realtime".into()));
+            cx.emit(Event::Notice("Máy chủ không cung cấp kênh realtime".into()));
+            return cx.reconnect.notified().await;
         };
-        let code = match socket::connect(&api.client, endpoint).await {
-            Ok((writer, reader)) => {
+        let connect = tokio::time::timeout(Duration::from_secs(15), socket::connect(&api.client, endpoint));
+        let code = match connect.await {
+            Ok(Ok((writer, reader))) => {
                 *cx.writer.lock().await = Some(writer);
                 let code = cx.pump(reader, api.acc.ping, &mut attempt).await;
                 if let Some(mut w) = cx.writer.lock().await.take() {
@@ -517,15 +551,13 @@ async fn sockets(cx: Shared) {
                 }
                 code
             }
-            Err(_) => 1006,
+            _ => 1006,
         };
         crate::log::write(format!("socket closed: {code}"));
         if matches!(code, socket::DUPLICATE | socket::KICKED) {
             // Retrying at once would fight the other session forever.
             cx.emit(Event::Net(Net::Replaced));
-            cx.reconnect.notified().await;
-            attempt = 0;
-            continue;
+            return cx.reconnect.notified().await;
         }
         cx.emit(Event::Net(Net::Connecting));
         let wait = Duration::from_secs(1 << attempt.min(5));
@@ -538,6 +570,33 @@ async fn sockets(cx: Shared) {
 }
 
 impl Ctx {
+    fn new(dir: PathBuf, store: Store, events: async_channel::Sender<Event>, media: reqwest::Client) -> Self {
+        Self {
+            dir,
+            store,
+            events,
+            api: RefCell::default(),
+            writer: Default::default(),
+            me: Cell::new(0),
+            last_cli: Cell::new(0),
+            waiting: RefCell::default(),
+            finished: RefCell::default(),
+            requests: RefCell::default(),
+            request_id: Cell::new(0),
+            sync_events: RefCell::default(),
+            drained: RefCell::default(),
+            archive: RefCell::default(),
+            unknown: RefCell::default(),
+            lookup: Notify::new(),
+            session: RefCell::default(),
+            media,
+            downloads: RefCell::default(),
+            texts: Default::default(),
+            media_slots: Semaphore::new(6),
+            reconnect: Notify::new(),
+        }
+    }
+
     fn emit(&self, e: Event) {
         let _ = self.events.try_send(e);
     }
@@ -548,6 +607,18 @@ impl Ctx {
 
     fn need_api(&self) -> Result<Api> {
         self.api().ok_or_else(|| Error::Other("Chưa kết nối tới Zalo".into()))
+    }
+
+    /// Waits for a sign-in that is under way, so what is sent right after the start goes out instead of failing.
+    async fn api_soon(&self) -> Result<Api> {
+        for _ in 0..80 {
+            // No task, no sign-in: signed out or offline.
+            if self.api().is_some() || self.session.borrow().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        self.need_api()
     }
 
     fn session_path(&self) -> PathBuf {
@@ -594,10 +665,17 @@ impl Ctx {
 
     async fn sign_in(&self, session: &Session) -> Result<()> {
         let mut client = Client::new(&session.imei, Some(&session.cookies))?;
-        let cached = self.store.get("web_version").and_then(|s| serde_json::from_str(&s).ok());
-        if let Some(found) = client.detect_version(cached).await {
-            client.api_version = found.1;
-            self.store.set("web_version", &serde_json::to_string(&found)?)?;
+        let cached: Option<(String, u32)> = self.store.get("web_version").and_then(|s| serde_json::from_str(&s).ok());
+        // Looked up once a day: it costs a page load before anything else can start.
+        match cached.clone().filter(|_| self.fresh("web_version_at", Duration::from_secs(86_400))) {
+            Some(known) => client.api_version = known.1,
+            None => {
+                if let Some(found) = client.detect_version(cached).await {
+                    client.api_version = found.1;
+                    self.store.set("web_version", &serde_json::to_string(&found)?)?;
+                    self.store.set("web_version_at", &now_ms().to_string())?;
+                }
+            }
         }
         let acc = client.sign_in().await?;
         let uid = acc.uid;
@@ -621,7 +699,17 @@ impl Ctx {
         Ok(())
     }
 
+    /// Whether the time stored under `key` is no longer ago than this.
+    fn fresh(&self, key: &str, age: Duration) -> bool {
+        let at = self.store.get(key).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        now_ms().saturating_sub(at) < age.as_millis() as u64
+    }
+
     async fn sync_people(&self) -> Result<()> {
+        // Closing and reopening the window signs in again; the lists do not change that fast.
+        if self.fresh("people_at", Duration::from_secs(3600)) {
+            return Ok(());
+        }
         let api = self.need_api()?;
         self.store.set_contacts(Kind::User, &api.friends().await?)?;
         self.show_lists();
@@ -638,6 +726,7 @@ impl Ctx {
         if let Ok(list) = api.muted().await {
             self.store.set_muted(&list)?;
         }
+        self.store.set("people_at", &now_ms().to_string())?;
         self.show_lists();
         Ok(())
     }
@@ -670,10 +759,12 @@ impl Ctx {
     /// Reads until the connection ends and returns its close code.
     async fn pump(&self, mut reader: Reader, ping: Duration, attempt: &mut usize) -> u16 {
         let mut timer = tokio::time::interval(ping.max(Duration::from_secs(5)));
+        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         timer.tick().await;
         loop {
             let frame = tokio::select! {
                 f = reader.next() => f,
+                _ = self.reconnect.notified() => return 1006,
                 _ = timer.tick() => {
                     let mut w = self.writer.lock().await;
                     match w.as_mut() {
@@ -752,18 +843,28 @@ impl Ctx {
         let me = self.me.get();
         let mut touched = HashSet::new();
         let mut fresh = vec![];
+        let mut known: HashMap<Thread, i64> = HashMap::new();
+        let mut missed = 0;
         self.store.batch(|store| {
             for (t, m) in raw.iter().filter_map(|r| parse_message(r, kind, me)) {
                 touched.insert(t);
                 match m {
                     Ok(m) => {
-                        let unread = live && m.from != me;
-                        if m.from == me && live {
+                        // What came while we were away is new when it is later than all we had. A chat we had
+                        // nothing of is history being filled in.
+                        let last = match known.get(&t) {
+                            Some(ts) => *ts,
+                            None => *known.entry(t).or_insert(store.conv(t)?.map_or(0, |c| c.last_ts)),
+                        };
+                        let new = live || (last > 0 && m.ts > last);
+                        let unread = new && m.from != me;
+                        if m.from == me && new {
                             // Answered from another device.
                             store.ensure_conv(t)?;
                             store.read(t)?;
                         }
                         if store.put_msg(t, &m, unread)? {
+                            missed += (unread && !live) as u32;
                             fresh.push((t, m));
                         } else if m.from == me {
                             self.emit(Event::Sent { thread: t, cli: m.cli_id, id: m.id });
@@ -788,6 +889,9 @@ impl Ctx {
         }
         for (thread, msg) in fresh {
             self.emit(Event::Message { thread, msg, live });
+        }
+        if missed > 0 {
+            self.emit(Event::Missed(missed));
         }
         Ok(())
     }
@@ -883,7 +987,13 @@ impl Ctx {
     fn receipt(&self, t: Thread, raw: &Value, status: Status) -> Result<()> {
         let id = [id_of(&raw["realMsgId"]), id_of(&raw["msgId"])].into_iter().find(|i| *i != 0).unwrap_or(0);
         let mine = raw["seenUids"].as_array().is_some_and(|l| l.len() == 1 && id_of(&l[0]) == self.me.get());
-        if t.id == 0 || id == 0 || mine {
+        if t.id == 0 || id == 0 {
+            return Ok(());
+        }
+        if mine {
+            // Read on another device.
+            self.store.read(t)?;
+            self.show_conv(t);
             return Ok(());
         }
         self.store.receipt(t, self.me.get(), id, status)?;
@@ -1139,17 +1249,8 @@ impl Ctx {
             Cmd::Older(t, ts, id) => self.older(t, ts, id).await,
             Cmd::SendText { thread, text, quote, mentions } => self.send_text(thread, text, quote, mentions).await,
             Cmd::SendFiles(t, files) => self.send_files(t, files).await,
-            Cmd::SendSticker(t, s) => {
-                let body = Body::Sticker { id: s.id, cate: s.cate, kind: s.kind };
-                let cli = self.pending(t, body, "chat.sticker", None)?;
-                let api = self.need_api();
-                let res = match api {
-                    Ok(api) => api.send_sticker(t, cli, &s).await,
-                    Err(e) => Err(e),
-                };
-                self.settle(t, cli, res)
-            }
-            Cmd::Retry(t, cli) => self.retry(t, cli).await,
+            Cmd::SendSticker(t, s) => self.send_sticker(t, s).await,
+            Cmd::Retry(t, cli, mentions) => self.retry(t, cli, mentions).await,
             Cmd::Discard(t, cli) => {
                 self.store.discard(t, cli)?;
                 self.emit(Event::Discarded { thread: t, cli });
@@ -1159,12 +1260,21 @@ impl Ctx {
                 let api = self.need_api()?;
                 let Some(m) = self.store.msg(t, id)? else { return Ok(()) };
                 let rtype = crate::REACTIONS.iter().find(|r| r.0 == code).map_or(-1, |r| r.1 as i32);
-                api.react(t, &m, code, rtype).await?;
-                self.store.react(t, id, self.me.get(), code)?;
-                if let Some(msg) = self.store.msg(t, id)? {
-                    self.emit(Event::Updated { thread: t, msg });
+                let me = self.me.get();
+                let before = m.reacts.iter().find(|r| r.0 == me).map_or(String::new(), |r| r.1.clone());
+                let show = |icon: &str| -> Result<()> {
+                    self.store.react(t, id, me, icon)?;
+                    if let Some(msg) = self.store.msg(t, id)? {
+                        self.emit(Event::Updated { thread: t, msg });
+                    }
+                    Ok(())
+                };
+                show(code)?;
+                let res = api.react(t, &m, code, rtype).await;
+                if res.is_err() {
+                    show(&before)?;
                 }
-                Ok(())
+                res
             }
             Cmd::Recall(t, id) => {
                 let Some(m) = self.store.msg(t, id)? else { return Ok(()) };
@@ -1194,6 +1304,14 @@ impl Ctx {
                 let more = after.len() as u32 == PAGE * 2;
                 msgs.extend(after);
                 self.emit(Event::Around { thread: t, msgs, focus: id, more });
+                Ok(())
+            }
+            Cmd::Newer(t, ts, id) => {
+                // The position itself comes along, so one more is asked for.
+                let mut msgs = self.store.page_from(t, (ts, id), PAGE + 1)?;
+                let end = msgs.len() as u32 <= PAGE;
+                msgs.retain(|m| m.id != id);
+                self.emit(Event::Newer { thread: t, msgs, end });
                 Ok(())
             }
             Cmd::Sync => self.sync_history().await,
@@ -1229,6 +1347,10 @@ impl Ctx {
             }
             Cmd::Fetch(url, tx) => {
                 let _ = tx.send(self.fetch(&url).await);
+                Ok(())
+            }
+            Cmd::Forget(url) => {
+                let _ = std::fs::remove_file(self.cache_path(&as_jpeg(&url)));
                 Ok(())
             }
             Cmd::Download { url, name, open } => {
@@ -1268,8 +1390,11 @@ impl Ctx {
     async fn open_thread(&self, t: Thread) -> Result<()> {
         let local = self.store.page(t, None, PAGE)?;
         let enough = local.len() as u32 == PAGE || t.kind == Kind::User;
+        // Nothing to bridge to in a group that was empty so far.
+        let bridge = !local.is_empty();
         self.emit(Event::Page { thread: t, msgs: local, older: false, end: t.kind == Kind::User && !enough });
-        if t.kind == Kind::Group && self.api().is_some() && self.pull_group(t, 0).await? > 0 {
+        let pull = t.kind == Kind::Group && self.api().is_some();
+        if pull && self.pull_group(t, 0, bridge).await.inspect_err(quiet).unwrap_or(0) > 0 {
             let msgs = self.store.page(t, None, PAGE)?;
             self.emit(Event::Page { thread: t, msgs, older: false, end: false });
             self.show_conv(t);
@@ -1282,7 +1407,8 @@ impl Ctx {
         let can_pull = t.kind == Kind::Group && self.api().is_some();
         if (msgs.len() as u32) < PAGE && can_pull && !self.drained.borrow().contains(&t.id) {
             let oldest = msgs.first().map_or(id, |m| m.id);
-            self.pull_group(t, oldest).await?;
+            // Without the network, what is stored still gets shown.
+            let _ = self.pull_group(t, oldest, false).await.inspect_err(quiet);
             msgs = self.store.page(t, Some((ts, id)), PAGE)?;
         }
         let end = (msgs.len() as u32) < PAGE && (!can_pull || self.drained.borrow().contains(&t.id));
@@ -1290,21 +1416,23 @@ impl Ctx {
         Ok(())
     }
 
-    /// Fetches one page of group history into the store and returns how many messages were new.
-    async fn pull_group(&self, t: Thread, before: u64) -> Result<usize> {
-        let mut cursor = before;
-        for _ in 0..4 {
-            let (new, next) = self.pull_group_page(t, cursor).await?;
+    /// Fetches group history into the store and returns how many messages were new. `bridge` goes on until it meets
+    /// what is stored already, so no hole is left in between.
+    async fn pull_group(&self, t: Thread, before: u64, bridge: bool) -> Result<usize> {
+        let (mut cursor, mut sum) = (before, 0);
+        for _ in 0..if bridge { 10 } else { 4 } {
+            let (new, all, next) = self.pull_group_page(t, cursor).await?;
+            sum += new;
             match next {
-                Some(next) if new == 0 && next != cursor => cursor = next,
-                _ => return Ok(new),
+                Some(next) if next != cursor && (new == 0 || (bridge && new == all)) => cursor = next,
+                _ => break,
             }
         }
-        Ok(0)
+        Ok(sum)
     }
 
-    /// One request. Returns the new messages and, when more exist, where to go on.
-    async fn pull_group_page(&self, t: Thread, before: u64) -> Result<(usize, Option<u64>)> {
+    /// One request. Returns how many messages were new, how many came and, when more exist, where to go on.
+    async fn pull_group_page(&self, t: Thread, before: u64) -> Result<(usize, usize, Option<u64>)> {
         let api = self.need_api()?;
         let old = before != 0 && self.archive.borrow().contains(&t.id);
         let v = match api.group_history(t.id, before, old).await {
@@ -1312,7 +1440,7 @@ impl Ctx {
             // -69: the server has nothing more for this request.
             Err(Error::Api { code: -69, .. }) => {
                 self.drained.borrow_mut().insert(t.id);
-                return Ok((0, None));
+                return Ok((0, 0, None));
             }
             Err(e) => return Err(e),
         };
@@ -1334,7 +1462,7 @@ impl Ctx {
             }
             Ok(n)
         })?;
-        Ok((new, Some(id_of(&v["lastMsgId"])).filter(|id| more && *id != 0)))
+        Ok((new, raw.len(), Some(id_of(&v["lastMsgId"])).filter(|id| more && *id != 0)))
     }
 
     /// Stores and shows an outgoing message before the network is involved.
@@ -1378,20 +1506,28 @@ impl Ctx {
             Box::new(Quote { owner: m.from, msg_id: m.id, name: m.from_name.clone(), text: m.body.preview() })
         });
         let cli = self.pending(t, Body::Text { text: text.clone() }, "webchat", q)?;
-        let res = match self.need_api() {
+        // One at a time: two quick messages on different connections could swap places.
+        let _turn = self.texts.lock().await;
+        let res = match self.api_soon().await {
             Ok(api) => api.send_text(t, cli, &text, quoted.as_ref(), &mentions).await,
             Err(e) => Err(e),
         };
         self.settle(t, cli, res)
     }
 
-    async fn retry(&self, t: Thread, cli: u64) -> Result<()> {
+    async fn retry(&self, t: Thread, cli: u64, mentions: Vec<(u64, usize, usize)>) -> Result<()> {
         let Some(m) = self.store.pending(t, cli)? else { return Ok(()) };
         match m.body {
             Body::Text { text } => {
                 self.store.discard(t, cli)?;
                 self.emit(Event::Discarded { thread: t, cli });
-                self.send_text(t, text, m.quote.map(|q| q.msg_id), vec![]).await
+                self.send_text(t, text, m.quote.map(|q| q.msg_id), mentions).await
+            }
+            Body::Sticker { id, cate, kind } => {
+                self.store.discard(t, cli)?;
+                self.emit(Event::Discarded { thread: t, cli });
+                let url = self.store.sticker(id).unwrap_or_default();
+                self.send_sticker(t, Sticker { id, cate, kind, url }).await
             }
             Body::Photo { url, .. } | Body::File { url, .. } => {
                 let Some(path) = self.store.own_file(&url).filter(|p| p.is_file()) else {
@@ -1403,6 +1539,16 @@ impl Ctx {
             }
             _ => Err(Error::Other("Không gửi lại được loại tin này".into())),
         }
+    }
+
+    async fn send_sticker(&self, t: Thread, s: Sticker) -> Result<()> {
+        let body = Body::Sticker { id: s.id, cate: s.cate, kind: s.kind };
+        let cli = self.pending(t, body, "chat.sticker", None)?;
+        let res = match self.api_soon().await {
+            Ok(api) => api.send_sticker(t, cli, &s).await,
+            Err(e) => Err(e),
+        };
+        self.settle(t, cli, res)
     }
 
     async fn send_files(&self, t: Thread, files: Vec<PathBuf>) -> Result<()> {
@@ -1427,8 +1573,20 @@ impl Ctx {
             queue.push((self.pending(t, body, kind, None)?, url, path, album));
         }
         let mut failed = None;
-        for (cli, url, path, album) in queue {
-            let res = self.send_file(t, cli, &url, &path, album).await;
+        // Uploaded a few at a time, sent in the order they were picked.
+        let uploads = queue.into_iter().map(|(cli, url, path, album)| async move {
+            let up = self.upload(t, cli, &url, &path, album).await;
+            (cli, url, up)
+        });
+        let mut uploads = std::pin::pin!(futures_util::stream::iter(uploads).buffered(3));
+        while let Some((cli, url, up)) = uploads.next().await {
+            let res = match up {
+                Ok(up) => match self.need_api() {
+                    Ok(api) => api.send_uploaded(t, up).await,
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
             self.emit(Event::Stopped(url));
             // One bad file must not hold back the rest.
             if let Err(e) = self.settle(t, cli, res) {
@@ -1438,8 +1596,16 @@ impl Ctx {
         failed.map_or(Ok(()), Err)
     }
 
-    async fn send_file(&self, t: Thread, cli: u64, url: &str, path: &Path, album: Option<api::Album>) -> Result<u64> {
-        let api = self.need_api()?;
+    /// Brings a file to the server, ready to be sent.
+    async fn upload(
+        &self,
+        t: Thread,
+        cli: u64,
+        url: &str,
+        path: &Path,
+        album: Option<api::Album>,
+    ) -> Result<api::Uploaded> {
+        let api = self.api_soon().await?;
         let progress = |done, total| self.emit(Event::Transfer { url: url.to_owned(), done, total });
         let mut up = api.upload(t, cli, path, album, progress).await?;
         if let Some(id) = up.wait_for.take() {
@@ -1456,7 +1622,7 @@ impl Ctx {
             };
             up.params.insert("fileUrl".into(), url.into());
         }
-        api.send_uploaded(t, up).await
+        Ok(up)
     }
 
     async fn seen(&self, t: Thread) -> Result<()> {
@@ -1495,11 +1661,13 @@ impl Ctx {
 
     async fn fetch(&self, url: &str) -> Option<Vec<u8>> {
         if let Some(path) = self.store.own_file(url) {
-            return std::fs::read(path).ok();
+            return tokio::task::spawn_blocking(move || std::fs::read(path).ok()).await.ok()?;
         }
         let url = &as_jpeg(url);
-        let path = self.dir.join("cache").join(crypto::md5_hex(url));
-        if let Ok(hit) = std::fs::read(&path) {
+        let path = self.cache_path(url);
+        // Off this thread, which has messages to handle.
+        let file = path.clone();
+        if let Ok(Some(hit)) = tokio::task::spawn_blocking(move || read_cached(&file)).await {
             return Some(hit);
         }
         let url = url::Url::parse(url).ok().filter(media_allowed)?;
@@ -1512,9 +1680,15 @@ impl Ctx {
             }
             buf.extend_from_slice(&chunk);
         }
-        // A cache that cannot be written just means another download.
-        let _ = std::fs::write(path, &buf);
+        // A cache that cannot be written just means another download. The rename keeps half a file from being read.
+        let part = path.with_extension("part");
+        let copy = buf.clone();
+        tokio::task::spawn_blocking(move || std::fs::write(&part, copy).and_then(|_| std::fs::rename(&part, &path)));
         Some(buf)
+    }
+
+    fn cache_path(&self, url: &str) -> PathBuf {
+        self.dir.join("cache").join(crypto::md5_hex(url))
     }
 
     async fn download(&self, url: &str, name: &str) -> Result<PathBuf> {
@@ -1538,6 +1712,53 @@ mod tests {
         assert_eq!(safe_name("con.txt"), "_con.txt");
         assert_eq!(safe_name("LPT1"), "_LPT1");
         assert_eq!(safe_name("báo cáo.pdf"), "báo cáo.pdf");
+    }
+
+    /// An engine without a network, and what it tells the window.
+    fn ctx(name: &str) -> (Ctx, async_channel::Receiver<Event>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("zalo-engine-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let cx = Ctx::new(dir.clone(), Store::open(&dir.join("t.db")).unwrap(), tx, reqwest::Client::new());
+        cx.me.set(1);
+        (cx, rx, dir)
+    }
+
+    fn raw(id: u64, from: u64, ts: i64) -> Value {
+        serde_json::json!({ "msgId": id.to_string(), "cliMsgId": id.to_string(), "uidFrom": from.to_string(),
+            "idTo": if from == 1 { "5" } else { "1" }, "ts": ts.to_string(), "msgType": "webchat", "content": "x" })
+    }
+
+    #[test]
+    fn what_came_while_away_is_unread() {
+        let (cx, rx, dir) = ctx("missed");
+        let t = Thread { kind: Kind::User, id: 5 };
+        let unread = || cx.store.conv(t).unwrap().unwrap().unread;
+        let missed = || std::iter::from_fn(|| rx.try_recv().ok()).filter(|e| matches!(e, Event::Missed(_))).count();
+        let catch_up = |list: &[Value]| cx.incoming(list, Kind::User, false).unwrap();
+
+        // Nothing known of this chat: its history, not news.
+        catch_up(&[raw(10, 5, 100), raw(11, 5, 110)]);
+        assert_eq!((unread(), missed()), (0, 0));
+        // Later than all we had. Known messages in the same answer do not count again.
+        catch_up(&[raw(10, 5, 100), raw(12, 5, 120), raw(13, 5, 130)]);
+        assert_eq!((unread(), missed()), (2, 1));
+        catch_up(&[raw(12, 5, 120), raw(13, 5, 130)]);
+        assert_eq!((unread(), missed()), (2, 0));
+        // Older than what is here: filling in.
+        catch_up(&[raw(9, 5, 90)]);
+        assert_eq!(unread(), 2);
+        // Our own later message means it was read elsewhere.
+        catch_up(&[raw(14, 5, 140), raw(15, 1, 150)]);
+        assert_eq!(unread(), 0);
+        cx.incoming(&[raw(16, 5, 160)], Kind::User, true).unwrap();
+        assert_eq!(unread(), 1);
+        // Seen on another device.
+        let seen = serde_json::json!({ "msgId": "16", "seenUids": ["1"] });
+        cx.receipt(t, &seen, Status::Seen).unwrap();
+        assert_eq!(unread(), 0);
+        drop(cx);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

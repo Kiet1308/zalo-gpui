@@ -18,13 +18,14 @@ imagesize = "0.14"
 md-5 = "0.10"
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "cookies", "gzip", "multipart", "json"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "functions"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", default-features = false, features = ["rt", "time", "sync", "macros"] }
 tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 url = "2"
-wasmi = "2"
+# Without `wat`: the parser for text modules, which would only add to the size.
+wasmi = { version = "2", default-features = false, features = ["std", "stable", "validate", "auto-dispatch", "memory64"] }
 ruzstd = "0.9"
 
 [target.'cfg(windows)'.dependencies]

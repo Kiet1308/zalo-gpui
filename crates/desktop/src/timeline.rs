@@ -127,6 +127,16 @@ pub struct Timeline {
     glide: Glide,
     /// Showing an older stretch: newer messages exist that are not loaded.
     detached: bool,
+    /// Newer messages are on their way to a detached view.
+    newer: bool,
+    /// Asking for older messages brought nothing; waits for the user to move again.
+    paused: bool,
+    asked: Instant,
+    /// Unread messages when the chat was opened, then the first of them.
+    unread: u32,
+    unread_at: Option<u64>,
+    /// Arrived below the part in view.
+    below: u32,
     /// Row under the mouse, the only one that gets its action buttons built.
     hovered: Option<u64>,
     /// Message to point out after a jump.
@@ -147,11 +157,18 @@ impl Timeline {
                 weak.update(cx, |this, cx| this.load_older(cx)).ok();
             }
         });
+        let unread = model.read(cx).row(thread).map_or(0, |r| r.conv.unread);
         Self {
             model,
             thread,
             items: vec![],
             list,
+            newer: false,
+            paused: false,
+            asked: Instant::now(),
+            unread,
+            unread_at: None,
+            below: 0,
             loaded: false,
             loading: false,
             end: false,
@@ -183,12 +200,41 @@ impl Timeline {
     }
 
     fn load_older(&mut self, cx: &mut Context<Self>) {
-        if self.loading || self.end || !self.loaded {
+        if self.loading || self.end || !self.loaded || self.paused {
             return;
         }
         let Some(i) = self.items.first() else { return };
         self.loading = true;
+        self.asked = Instant::now();
         self.model.read(cx).send(Cmd::Older(self.thread, i.m.ts, i.m.id));
+    }
+
+    /// Loads what a detached view lacks at its end.
+    fn load_newer(&mut self, cx: &mut Context<Self>) {
+        let last = self.items.last().and_then(|i| i.all().last());
+        if let Some(m) = last.filter(|_| self.detached && !self.newer) {
+            self.newer = true;
+            self.model.read(cx).send(Cmd::Newer(self.thread, m.ts, m.id));
+        }
+    }
+
+    /// Photos in order with their size, for the viewer.
+    pub fn photos(&self) -> Vec<(String, u32, u32)> {
+        let photo = |m: &Message| match &m.body {
+            Body::Photo { url, thumb, w, h, .. } => {
+                Some((if url.is_empty() { thumb.clone() } else { url.clone() }, *w, *h))
+            }
+            _ => None,
+        };
+        self.items.iter().flat_map(Item::all).filter_map(photo).collect()
+    }
+
+    /// Moves by a part of the visible height, eased like the wheel. Positive moves towards newer messages.
+    pub fn page(&mut self, part: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.glide.add(-part * self.list.viewport_bounds().size.height.as_f32());
+        if self.glide.begin(Instant::now()) {
+            self.tick(window, cx);
+        }
     }
 
     /// The item holding a message that is still being sent.
@@ -243,6 +289,7 @@ impl Timeline {
                 self.end = end;
                 let older = build(msgs);
                 let n = older.len();
+                self.paused = n == 0;
                 self.items.splice(0..0, older);
                 self.list.splice(0..0, n);
                 self.remeasure(n);
@@ -250,6 +297,8 @@ impl Timeline {
                     self.remeasure(n - 1);
                 }
             }
+            // The newest messages do not belong in a stretch that ends before them.
+            ChatEvent::Page { .. } if self.loaded && self.detached => return,
             // A refresh from the server: keep the scroll position, add what is new.
             ChatEvent::Page { msgs, end, .. } if self.loaded => {
                 self.end &= end;
@@ -261,6 +310,20 @@ impl Timeline {
                 self.items = build(msgs);
                 self.list.reset(self.items.len());
                 self.list.set_follow_mode(FollowMode::Tail);
+                self.mark_unread(cx);
+            }
+            ChatEvent::Newer { msgs, end } => {
+                self.newer = false;
+                if !self.detached {
+                    return;
+                }
+                let (from, more) = (self.items.len(), build(msgs));
+                self.list.splice(from..from, more.len());
+                self.items.extend(more);
+                self.detached = !end;
+                if from > 0 {
+                    self.remeasure(from - 1);
+                }
             }
             ChatEvent::Around { msgs, focus, more } => {
                 let items = build(msgs);
@@ -284,10 +347,19 @@ impl Timeline {
                 self.focus = Some((focus, clear));
             }
             // Its place is past the loaded stretch.
-            ChatEvent::Message { msg, .. } if self.detached && msg.id != 0 => return,
-            ChatEvent::Message { msg, .. } => {
+            ChatEvent::Message { msg, live } if self.detached && msg.id != 0 => {
+                self.below += (live && msg.from != self.me(cx)) as u32;
+            }
+            ChatEvent::Message { msg, live } => {
                 if self.detached {
                     self.follow_end(cx);
+                }
+                if live && msg.from != self.me(cx) {
+                    if self.list.is_following_tail() {
+                        self.read(cx);
+                    } else {
+                        self.below += 1;
+                    }
                 }
                 self.insert(msg);
                 if self.items.len() > KEEP && self.list.is_following_tail() {
@@ -342,6 +414,39 @@ impl Timeline {
         cx.notify();
     }
 
+    /// Finds the first unread message, and starts there when there is a lot to read.
+    fn mark_unread(&mut self, cx: &App) {
+        let me = self.me(cx);
+        let mut left = std::mem::take(&mut self.unread);
+        if left == 0 {
+            return;
+        }
+        let many = left >= 8;
+        let mut at = None;
+        for (i, item) in self.items.iter().enumerate().rev() {
+            let theirs = item.all().filter(|m| m.from != me).count() as u32;
+            if theirs > 0 {
+                at = Some(i);
+                left = left.saturating_sub(theirs);
+                if left == 0 {
+                    break;
+                }
+            }
+        }
+        let Some(at) = at else { return };
+        self.unread_at = Some(self.items[at].m.id);
+        if many {
+            self.list.scroll_to(ListOffset { item_ix: at, offset_in_item: px(0.) });
+        }
+    }
+
+    fn read(&self, cx: &App) {
+        let m = self.model.read(cx);
+        if m.window_active {
+            m.seen(self.thread, cx);
+        }
+    }
+
     // ---- scrolling ----
 
     fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -366,16 +471,21 @@ impl Timeline {
 
     /// Positive moves towards newer messages.
     pub fn scroll(&mut self, by: f32, cx: &mut Context<Self>) {
+        // Rows further away than this may not be measured yet, and count as having no height.
+        let by = by.clamp(-280., 280.);
         let at = self.list.scroll_px_offset_for_scrollbar();
-        // Not `scroll_by`: while following the end that one counts from past the last row and never leaves it.
-        self.list.set_offset_from_scrollbar(gpui::point(px(0.), at.y - px(by)));
+        if by > 0. && !self.list.is_following_tail() {
+            // The scrollbar's way ends at the last measured row, which after a jump is not the last one.
+            self.list.scroll_by(px(by));
+        } else {
+            // `scroll_by` counts from past the last row while following the end, and never leaves it.
+            self.list.set_offset_from_scrollbar(gpui::point(px(0.), at.y - px(by)));
+        }
         let stuck = self.list.scroll_px_offset_for_scrollbar().y == at.y;
         if stuck {
             self.glide.stop();
         }
-        if self.list.logical_scroll_top().item_ix < 15 {
-            self.load_older(cx);
-        }
+        self.paused = false;
         cx.notify();
     }
 
@@ -401,6 +511,11 @@ impl Timeline {
         let tail = next.is_none_or(|n| n.day != it.day || n.m.from != m.from || n.m.ts - it.last_ts() > 300_000);
         let group = self.thread.kind == Kind::Group;
         let (id, cli) = (m.id, m.cli_id);
+        // One photo that did not go out matters more than the others that did.
+        let rank = |s: &Status| if *s == Status::Failed { 0 } else { 1 + *s as u8 };
+        let state = it.all().map(|m| m.status).min_by_key(rank).unwrap_or(m.status);
+        let failed = it.all().find(|m| m.status == Status::Failed).map(|m| (m.id, m.cli_id));
+        let muted = if mine { c.mine_muted } else { c.muted };
         let quoted = m.quote.as_ref().map_or(0, |q| q.msg_id);
         let pointed = self.focus.as_ref().is_some_and(|f| it.all().any(|m| m.id == f.0));
 
@@ -413,12 +528,21 @@ impl Timeline {
             }
         });
         let bare = matches!(m.body, Body::Sticker { .. } | Body::Photo { .. } | Body::Video { .. });
-        let status = mine.then(|| match m.status {
-            Status::Sending => icon("clock", 12., c.muted),
-            Status::Sent => icon("check", 12., c.muted),
-            Status::Delivered => icon("checks", 13., c.muted),
-            Status::Seen => icon("checks", 13., c.accent),
-            Status::Failed => icon("alert", 13., c.danger),
+        let status = mine.then(|| {
+            let mark = match state {
+                Status::Sending => icon("clock", 12., muted),
+                Status::Sent => icon("check", 12., muted),
+                Status::Delivered => icon("checks", 13., muted),
+                Status::Seen => icon("checks", 13., c.accent),
+                Status::Failed => icon("alert", 15., c.danger),
+            };
+            let d = div().id(("status", ix)).child(mark);
+            match failed {
+                Some((id, cli)) => d.cursor_pointer().on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
+                    cx.emit(Ask::Menu { at: e.position(), id, cli });
+                })),
+                None => d,
+            }
         });
         let sender = (group && !mine && first && !it.name.is_empty()).then(|| {
             div().text_size(px(12.)).text_color(c.accent).font_weight(FontWeight::MEDIUM).child(it.name.clone())
@@ -430,7 +554,7 @@ impl Timeline {
                 .border_color(c.accent)
                 .text_size(px(12.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(name))
-                .child(div().truncate().text_color(c.muted).child(text))
+                .child(div().truncate().text_color(muted).child(text))
                 .id(("quote", ix))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -438,7 +562,7 @@ impl Timeline {
                 }))
         });
         // A run of messages shows its time once, at the end.
-        let stamped = tail || matches!(m.status, Status::Sending | Status::Failed);
+        let stamped = tail || matches!(state, Status::Sending | Status::Failed);
         let footer = stamped.then(|| {
             div()
                 .flex()
@@ -446,7 +570,7 @@ impl Timeline {
                 .items_center()
                 .gap_1()
                 .text_size(px(10.5))
-                .text_color(c.muted)
+                .text_color(if bare { c.muted } else { muted })
                 .child(it.clock.clone())
                 .children(status)
         });
@@ -477,7 +601,7 @@ impl Timeline {
         });
         let last = ix + 1 == self.items.len();
         let bubble = div()
-            .max_w(px(540.))
+            .max_w_full()
             .min_w_0()
             .flex()
             .flex_col()
@@ -539,9 +663,25 @@ impl Timeline {
                     })))
             });
 
+        let divider = self.unread_at.is_some_and(|u| u == it.m.id).then(|| {
+            let line = || div().flex_1().h(px(1.)).bg(c.danger.opacity(0.4));
+            div()
+                .px_4()
+                .pt_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .text_size(px(11.5))
+                .text_color(c.danger)
+                .child(line())
+                .child("Tin chưa đọc")
+                .child(line())
+        });
+
         div()
             .w_full()
             .children(header)
+            .children(divider)
             .child(
                 div()
                     .id(("msg", ix))
@@ -565,6 +705,7 @@ impl Timeline {
                             .flex()
                             .flex_col()
                             .min_w_0()
+                            .max_w(px(540.))
                             .map(|d| if mine { d.items_end() } else { d.items_start() })
                             .child(bubble)
                             .children(badge);
@@ -650,7 +791,9 @@ impl Timeline {
                 };
                 // Wide enough for the progress line, so the bubble keeps its size.
                 card(("file", ix), "file", it.text.clone(), sub, c)
-                    .min_w(px(290.))
+                    .w(px(290.))
+                    .max_w_full()
+                    .min_w_0()
                     .when(remote, |d| d.child(side).on_click(self.download(url, name.clone(), false)))
                     .children(self.bar(url, c, cx))
                     .into_any_element()
@@ -701,9 +844,14 @@ impl Timeline {
                 let Body::Photo { url, thumb, .. } = &m.body else { return None };
                 let full = if url.is_empty() { thumb.clone() } else { url.clone() };
                 let (id, cli) = (m.id, m.cli_id);
+                let failed = m.status == Status::Failed;
                 let src = if thumb.is_empty() { url } else { thumb };
                 Some(
                     picture(("album", ix * 16 + k), src, side, side, c, window, cx)
+                        .when(failed, |d| {
+                            let mark = div().p_1().rounded_full().bg(c.panel).child(icon("alert", 14., c.danger));
+                            d.child(div().absolute().bottom_1().right_1().child(mark))
+                        })
                         .children(self.bar(url, c, cx))
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::View(full.clone()))))
                         .on_mouse_down(
@@ -748,16 +896,24 @@ fn picture(
     cx: &mut App,
 ) -> gpui::Stateful<gpui::Div> {
     let pic = images::get(url, w.max(h), window, cx);
-    div()
-        .id(id)
-        .relative()
-        .w(px(w))
-        .h(px(h))
-        .rounded(px(12.))
-        .overflow_hidden()
-        .bg(c.border)
-        .cursor_pointer()
-        .when_some(pic, |d, i| d.child(img(i).size_full().rounded(px(12.)).object_fit(ObjectFit::Cover)))
+    div().id(id).relative().w(px(w)).h(px(h)).rounded(px(12.)).overflow_hidden().bg(c.border).cursor_pointer().map(
+        |d| match pic {
+            Some(i) => d.child(img(i).size_full().rounded(px(12.)).object_fit(ObjectFit::Cover)),
+            None if images::failed(url, w.max(h), window, cx) => d.child(
+                div()
+                    .size_full()
+                    .p_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_center()
+                    .text_size(px(12.))
+                    .text_color(c.muted)
+                    .child("Chưa tải được ảnh"),
+            ),
+            None => d,
+        },
+    )
 }
 
 fn fit(w: u32, h: u32, max: f32) -> (f32, f32) {
@@ -789,9 +945,15 @@ fn rich_text(ix: usize, it: &Item, c: &Colors) -> AnyElement {
     };
     let text = it.text.clone();
     let ranges = it.links.clone();
-    let styled = StyledText::new(it.text.clone()).with_highlights(it.links.iter().map(|r| (r.clone(), style)));
     let click = move |i: usize, _: &mut Window, cx: &mut App| open_link(&text[ranges[i].clone()], cx);
-    base.child(InteractiveText::new(("text", ix), styled).on_click(it.links.clone(), click)).into_any_element()
+    // The selectable text is what shows; the one on top only takes the clicks on links.
+    let shown =
+        SelectableText::new(("sel", ix), it.text.clone()).highlights(it.links.iter().map(|r| (r.clone(), style)));
+    let taps = InteractiveText::new(("text", ix), StyledText::new(it.text.clone())).on_click(it.links.clone(), click);
+    base.relative()
+        .child(shown)
+        .child(div().absolute().inset_0().text_color(gpui::transparent_black()).child(taps))
+        .into_any_element()
 }
 
 fn card(
@@ -804,7 +966,7 @@ fn card(
     div()
         .id(id)
         .relative()
-        .min_w(px(220.))
+        .min_w(px(160.))
         .pb(px(6.))
         .flex()
         .items_center()
@@ -833,6 +995,22 @@ fn card(
 impl Render for Timeline {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
+        let top = self.list.logical_scroll_top().item_ix;
+        // Here rather than on the wheel, so the scrollbar and the keyboard load as well.
+        if top < 15 {
+            self.load_older(cx);
+        }
+        if self.detached && top + 40 >= self.items.len() {
+            self.load_newer(cx);
+        }
+        if self.below > 0 && !self.detached && self.list.is_following_tail() {
+            self.below = 0;
+            self.read(cx);
+        }
+        let below = self.below;
+        let waiting = self.loading && top < 4 && self.asked.elapsed() > Duration::from_millis(200);
+        let pill =
+            || div().px_3().py(px(3.)).rounded_full().bg(c.panel).shadow_sm().text_size(px(11.)).text_color(c.muted);
         let away = self.detached || (!self.list.is_following_tail() && self.items.len() > 10);
         div()
             .size_full()
@@ -870,6 +1048,16 @@ impl Render for Timeline {
             // Painted above the list, so it sees the wheel first and can ease it.
             .child(div().absolute().inset_0().on_scroll(cx.listener(Self::wheel)))
             .child(Scrollbar::vertical(&self.list))
+            .when(away || waiting, |d| {
+                // Where in time the view is, since the date line has scrolled out.
+                let label = match self.items.get(top) {
+                    _ if waiting => "Đang tải tin cũ hơn…".into(),
+                    Some(i) => text::day_label(i.m.ts),
+                    None => String::new(),
+                };
+                let label = (!label.is_empty()).then(|| pill().child(label));
+                d.child(div().absolute().top_2().left_0().right_0().flex().justify_center().children(label))
+            })
             .when(away, |d| {
                 d.child(
                     div()
@@ -888,7 +1076,20 @@ impl Render for Timeline {
                         .justify_center()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| this.follow_end(cx)))
-                        .child(icon("arrow", 18., c.muted)),
+                        .child(icon("arrow", 18., c.muted))
+                        .when(below > 0, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(-8.))
+                                    .px(px(6.))
+                                    .rounded_full()
+                                    .bg(c.danger)
+                                    .text_size(px(11.))
+                                    .text_color(gpui::white())
+                                    .child(if below > 99 { "99+".to_owned() } else { below.to_string() }),
+                            )
+                        }),
                 )
             })
     }

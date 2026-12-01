@@ -9,9 +9,10 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     ptr::{null, null_mut},
+    rc::Rc,
     sync::{
         Mutex,
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicIsize, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -33,12 +34,14 @@ use windows_sys::{
     },
     core::w,
 };
-use zalo_core::{Engine, Event, Thread};
+use zalo_core::{Cmd, Engine, Event, Thread, engine::Net};
 
 pub enum TrayEvent {
     Open,
     /// The last notification was clicked.
     OpenLast,
+    /// The computer woke up.
+    Wake,
     Quit,
 }
 
@@ -57,6 +60,9 @@ thread_local! {
 /// Set once the hidden window exists, for the thread that shows notifications.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static LAST: Mutex<Option<Thread>> = Mutex::new(None);
+static UNREAD: AtomicU32 = AtomicU32::new(0);
+/// Broadcast by Explorer when it starts again and has forgotten every icon.
+static TASKBAR: AtomicU32 = AtomicU32::new(0);
 
 /// Becomes the only instance. `wait` covers the previous process during a handover.
 /// On failure the running instance is asked to show its window.
@@ -70,10 +76,17 @@ pub fn claim(wait: Duration) -> bool {
         if matches!(WaitForSingleObject(mutex, wait.as_millis() as u32), WAIT_OBJECT_0 | WAIT_ABANDONED) {
             return true;
         }
-        let hwnd = FindWindowW(CLASS, null());
-        if !hwnd.is_null() {
-            AllowSetForegroundWindow(ASFW_ANY);
-            PostMessageW(hwnd, WM_SHOW_APP, 0, 0);
+        // The other process may just be starting, or on its way out and about to let go.
+        for _ in 0..20 {
+            let hwnd = FindWindowW(CLASS, null());
+            if !hwnd.is_null() {
+                AllowSetForegroundWindow(ASFW_ANY);
+                PostMessageW(hwnd, WM_SHOW_APP, 0, 0);
+                return false;
+            }
+            if matches!(WaitForSingleObject(mutex, 150), WAIT_OBJECT_0 | WAIT_ABANDONED) {
+                return true;
+            }
         }
         false
     }
@@ -102,28 +115,38 @@ pub fn start() -> async_channel::Receiver<TrayEvent> {
 }
 
 /// Runs without a window until the user opens the app (`Some`) or quits (`None`).
-pub fn background(engine: &Engine) -> Option<Option<Thread>> {
+pub fn background(engine: &Rc<Engine>) -> Option<Option<Thread>> {
     let events = engine.events.clone();
     let notifier = std::thread::Builder::new().name("notify".into()).stack_size(256 << 10);
     let spawned = notifier.spawn(move || {
-        let mut names: HashMap<Thread, (String, bool)> = HashMap::new();
+        // Name, muted, unread.
+        let mut names: HashMap<Thread, (String, bool, u32)> = HashMap::new();
+        let total = |names: &HashMap<_, (String, bool, u32)>| {
+            unread(names.values().filter(|n| !n.1).map(|n| n.2).sum());
+        };
         let mut me = 0;
         while let Ok(e) = events.recv_blocking() {
             match e {
                 Event::Me(m) => me = m.id,
                 Event::Convs(list) => {
-                    names = list.into_iter().map(|c| (c.thread, (c.name, c.muted))).collect();
+                    names = list.into_iter().map(|c| (c.thread, (c.name, c.muted, c.unread))).collect();
+                    total(&names);
                 }
                 Event::Conv(c) => {
-                    names.insert(c.thread, (c.name, c.muted));
+                    names.insert(c.thread, (c.name, c.muted, c.unread));
+                    total(&names);
                 }
                 Event::Message { thread, msg, live: true } if msg.from != me => {
-                    let (name, muted) = names.get(&thread).cloned().unwrap_or_default();
+                    let (name, muted, _) = names.get(&thread).cloned().unwrap_or_default();
                     if !muted {
                         *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
                         let name = if name.is_empty() { msg.from_name.clone() } else { name };
                         balloon(&name, &notification_text(thread, &msg));
                     }
+                }
+                Event::Missed(n) => balloon("Zalo GPUI", &format!("{n} tin nhắn mới trong lúc mất kết nối")),
+                Event::Net(Net::Replaced) => {
+                    balloon("Zalo GPUI", "Tài khoản vừa được mở ở nơi khác, ở đây tạm dừng nhận tin");
                 }
                 // Only the window can show the sign-in screen.
                 Event::NeedLogin(_) => post(WM_SHOW_APP),
@@ -134,10 +157,12 @@ pub fn background(engine: &Engine) -> Option<Option<Thread>> {
     if spawned.is_err() {
         return Some(None);
     }
-    let outcome = std::rc::Rc::new(RefCell::new(None));
+    let outcome = Rc::new(RefCell::new(None));
     let slot = outcome.clone();
+    let engine = engine.clone();
     run(Box::new(move |e| {
         *slot.borrow_mut() = match e {
+            TrayEvent::Wake => return engine.send(Cmd::Reconnect),
             TrayEvent::Open => Some(None),
             TrayEvent::OpenLast => Some(*LAST.lock().unwrap_or_else(|e| e.into_inner())),
             TrayEvent::Quit => None,
@@ -213,6 +238,7 @@ fn run(handler: Handler) {
         if hwnd.is_null() {
             return;
         }
+        TASKBAR.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         add_icon(hwnd);
         WINDOW.store(hwnd as isize, Ordering::Release);
         let mut msg = MSG::default();
@@ -229,9 +255,29 @@ fn add_icon(hwnd: HWND) {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = WM_TRAY;
     data.hIcon = make_icon();
-    copy(&mut data.szTip, "Zalo GPUI");
+    data.szTip = tip(UNREAD.load(Ordering::Relaxed));
     // SAFETY: `data` is fully initialised and outlives the call.
     unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+}
+
+fn tip(unread: u32) -> [u16; 128] {
+    let mut text = [0; 128];
+    let line = if unread > 0 { format!("Zalo GPUI: {unread} tin chưa đọc") } else { "Zalo GPUI".into() };
+    copy(&mut text, &line);
+    text
+}
+
+/// Shows the number of unread messages when the mouse is over the icon.
+pub fn unread(n: u32) {
+    let hwnd = WINDOW.load(Ordering::Acquire);
+    if UNREAD.swap(n, Ordering::Relaxed) == n || hwnd == 0 {
+        return;
+    }
+    let mut data = icon_data(hwnd as HWND);
+    data.uFlags = NIF_TIP;
+    data.szTip = tip(n);
+    // SAFETY: `data` is fully initialised and outlives the call.
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
 /// Also called on exit paths that skip the message loop, so no dead icon stays behind.
@@ -260,6 +306,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => {}
         },
         WM_SHOW_APP => emit(TrayEvent::Open),
+        WM_POWERBROADCAST if wp as u32 == PBT_APMRESUMEAUTOMATIC => emit(TrayEvent::Wake),
+        _ if msg != 0 && msg == TASKBAR.load(Ordering::Relaxed) => add_icon(hwnd),
         // SAFETY: forwards the unmodified arguments.
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
