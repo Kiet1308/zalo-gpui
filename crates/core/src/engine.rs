@@ -1,0 +1,1536 @@
+//! Owns the network, the store and the session on one thread. The UI talks to it over channels.
+
+use crate::{
+    Body, Contact, Conv, Error, Kind, Message, Quote, Result, Status, Sticker, Thread,
+    api::Api,
+    crypto,
+    http::{Client, USER_AGENT, is_zalo_host},
+    id_of, int_of,
+    login::{QrEnd, QrEvent},
+    now_ms, parse_message,
+    socket::{self, Frame, Reader, Writer},
+    store::Store,
+    str_of, sync, unwrap_json,
+    vault::{self, Session},
+};
+use serde_json::Value;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, Semaphore, mpsc, oneshot},
+    task::{AbortHandle, spawn_local},
+};
+
+pub const PAGE: u32 = 40;
+/// An unattended sign-in screen stops asking the server for new codes after this many.
+const QR_RENEWALS: usize = 6;
+/// How far back a sync reaches, as in the web app.
+const SYNC_DAYS: u64 = 14;
+const SYNC_LIMIT: usize = 256 << 20;
+/// Time to accept on the phone, and the longest pause between parts after that.
+const CONFIRM: Duration = Duration::from_secs(120);
+const BATCH: Duration = Duration::from_secs(40);
+const MEDIA_LIMIT: usize = 32 << 20;
+const CACHE_LIMIT: u64 = 256 << 20;
+
+pub enum Cmd {
+    StartQr,
+    Open(Thread),
+    /// Page of messages before the (ts, id) cursor.
+    Older(Thread, i64, u64),
+    SendText {
+        thread: Thread,
+        text: String,
+        quote: Option<u64>,
+        mentions: Vec<(u64, usize, usize)>,
+    },
+    SendFiles(Thread, Vec<PathBuf>),
+    SendSticker(Thread, Sticker),
+    Retry(Thread, u64),
+    Discard(Thread, u64),
+    /// Empty code clears the reaction.
+    React(Thread, u64, &'static str),
+    Recall(Thread, u64),
+    Typing(Thread),
+    Seen(Thread),
+    Members(u64),
+    /// Shows the history around one message.
+    Jump(Thread, u64),
+    /// Copies recent history from the phone.
+    Sync,
+    Pin(Thread, bool),
+    Mute(Thread, bool),
+    Search(String),
+    Stickers(String),
+    StickerUrl(u64),
+    Fetch(String, oneshot::Sender<Option<Vec<u8>>>),
+    Download {
+        url: String,
+        name: String,
+        open: bool,
+    },
+    Reconnect,
+    Logout,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Net {
+    Connecting,
+    Online,
+    /// Started to read local data only.
+    Offline,
+    /// Another Zalo Web session took over; stays off until the user asks.
+    Replaced,
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum SyncState {
+    /// This account's history was never copied to this computer.
+    Never,
+    /// What is going on, in words.
+    Working(String),
+    Progress {
+        done: usize,
+        total: usize,
+        messages: usize,
+    },
+    Done {
+        conversations: usize,
+        messages: usize,
+    },
+    Failed(String),
+}
+
+pub enum Event {
+    Sync(SyncState),
+    NeedLogin(Option<String>),
+    Qr(Vec<u8>),
+    QrScanned(String),
+    Me(Contact),
+    Convs(Vec<Conv>),
+    Conv(Conv),
+    Contacts {
+        friends: Vec<Contact>,
+        groups: Vec<Contact>,
+    },
+    Page {
+        thread: Thread,
+        msgs: Vec<Message>,
+        older: bool,
+        end: bool,
+    },
+    /// Messages around `focus`. `more` means newer ones exist past the end.
+    Around {
+        thread: Thread,
+        msgs: Vec<Message>,
+        focus: u64,
+        more: bool,
+    },
+    Message {
+        thread: Thread,
+        msg: Message,
+        live: bool,
+    },
+    Updated {
+        thread: Thread,
+        msg: Message,
+    },
+    Sent {
+        thread: Thread,
+        cli: u64,
+        id: u64,
+    },
+    Discarded {
+        thread: Thread,
+        cli: u64,
+    },
+    Receipt {
+        thread: Thread,
+        id: u64,
+        status: Status,
+    },
+    Typing {
+        thread: Thread,
+        name: String,
+    },
+    Members {
+        group: u64,
+        list: Vec<Contact>,
+    },
+    Search {
+        query: String,
+        hits: Vec<(Thread, Message)>,
+    },
+    Stickers(Vec<Sticker>),
+    StickerUrl(u64, String),
+    Downloaded {
+        path: PathBuf,
+        open: bool,
+    },
+    Net(Net),
+    Notice(String),
+}
+
+pub struct Engine {
+    tx: mpsc::UnboundedSender<Cmd>,
+    pub events: async_channel::Receiver<Event>,
+}
+
+impl Engine {
+    /// `offline` only shows what is stored in `dir`.
+    pub fn start(dir: PathBuf, offline: bool) -> Result<Self> {
+        std::fs::create_dir_all(dir.join("cache"))?;
+        crate::log::open(&dir);
+        let store = Store::open(&dir.join("zalo.db"))?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (etx, events) = async_channel::unbounded();
+        let spawned = std::thread::Builder::new().name("zalo".into()).stack_size(1 << 20).spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                // DNS and file IO only; the default of 512 is for servers.
+                .max_blocking_threads(4)
+                .thread_stack_size(256 << 10)
+                .build()
+                .expect("tokio runtime");
+            tokio::task::LocalSet::new().block_on(&rt, run(dir, store, rx, etx, offline));
+        });
+        spawned?;
+        Ok(Self { tx, events })
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        // Only fails once the engine thread is gone, which means the process is exiting.
+        let _ = self.tx.send(cmd);
+    }
+
+    pub fn fetch(&self, url: String) -> oneshot::Receiver<Option<Vec<u8>>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Cmd::Fetch(url, tx));
+        rx
+    }
+}
+
+struct Ctx {
+    dir: PathBuf,
+    store: Store,
+    events: async_channel::Sender<Event>,
+    api: RefCell<Option<Api>>,
+    writer: tokio::sync::Mutex<Option<Writer>>,
+    me: Cell<u64>,
+    last_cli: Cell<u64>,
+    /// Uploads waiting for the socket to report the final url, and urls that arrived first.
+    waiting: RefCell<HashMap<String, oneshot::Sender<String>>>,
+    finished: RefCell<HashMap<String, String>>,
+    /// Files being sent, shown from disk until the server's copy is known.
+    local: RefCell<HashMap<String, PathBuf>>,
+    /// Socket requests waiting for their answer: (error code, data).
+    requests: RefCell<HashMap<String, oneshot::Sender<(i64, Value)>>>,
+    request_id: Cell<u32>,
+    /// Where a running sync listens for what the phone reports.
+    sync_events: RefCell<Option<mpsc::UnboundedSender<(String, Value)>>>,
+    /// Groups whose server history is exhausted, or read from the archive tier.
+    drained: RefCell<HashSet<u64>>,
+    archive: RefCell<HashSet<u64>>,
+    unknown: RefCell<HashSet<Thread>>,
+    lookup: Notify,
+    /// Tasks tied to the signed-in account.
+    session: RefCell<Vec<AbortHandle>>,
+    media: reqwest::Client,
+    media_slots: Semaphore,
+    reconnect: Notify,
+}
+
+type Shared = Rc<Ctx>;
+
+async fn run(
+    dir: PathBuf,
+    store: Store,
+    mut rx: mpsc::UnboundedReceiver<Cmd>,
+    events: async_channel::Sender<Event>,
+    offline: bool,
+) {
+    let media = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .referer(false)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            if a.previous().len() < 4 && media_allowed(a.url()) { a.follow() } else { a.stop() }
+        }))
+        .build();
+    let media = match media {
+        Ok(m) => m,
+        Err(e) => {
+            let _ = events.send(Event::Notice(Error::from(e).to_string())).await;
+            return;
+        }
+    };
+    let cx = Rc::new(Ctx {
+        dir,
+        store,
+        events,
+        api: RefCell::default(),
+        writer: Default::default(),
+        me: Cell::new(0),
+        last_cli: Cell::new(0),
+        waiting: RefCell::default(),
+        finished: RefCell::default(),
+        local: RefCell::default(),
+        requests: RefCell::default(),
+        request_id: Cell::new(0),
+        sync_events: RefCell::default(),
+        drained: RefCell::default(),
+        archive: RefCell::default(),
+        unknown: RefCell::default(),
+        lookup: Notify::new(),
+        session: RefCell::default(),
+        media,
+        media_slots: Semaphore::new(6),
+        reconnect: Notify::new(),
+    });
+
+    match vault::load(&cx.session_path()) {
+        _ if offline => {
+            cx.emit(Event::Net(Net::Offline));
+            cx.show_cached();
+        }
+        Ok(Some(s)) => {
+            cx.show_cached();
+            let h = spawn_local(resume(cx.clone(), s));
+            cx.session.borrow_mut().push(h.abort_handle());
+        }
+        Ok(None) => cx.emit(Event::NeedLogin(None)),
+        Err(e) => cx.emit(Event::NeedLogin(Some(e.to_string()))),
+    }
+
+    // Nobody waits for the cache sweep; it only trims old files.
+    let cache = cx.dir.join("cache");
+    tokio::task::spawn_blocking(move || prune(&cache, CACHE_LIMIT));
+
+    let mut qr: Option<AbortHandle> = None;
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            Cmd::StartQr => {
+                if let Some(h) = qr.take() {
+                    h.abort();
+                }
+                qr = Some(spawn_local(login(cx.clone())).abort_handle());
+            }
+            Cmd::Logout => {
+                let cx = cx.clone();
+                spawn_local(async move { cx.logout().await });
+            }
+            cmd => {
+                let cx = cx.clone();
+                spawn_local(async move {
+                    if let Err(e) = cx.handle(cmd).await {
+                        crate::log::write(format!("command failed: {e}"));
+                        cx.emit(Event::Notice(e.to_string()));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Media urls come from other users, so they may only point at Zalo's own CDNs over https.
+fn media_allowed(url: &url::Url) -> bool {
+    let cdn = ["zmdcdn.me", "zascdn.me", "dlfl.vn", "dlfl.me"];
+    url.scheme() == "https"
+        && url.host_str().is_some_and(|h| {
+            is_zalo_host(h) || cdn.iter().any(|d| h.strip_suffix(d).is_some_and(|p| p.is_empty() || p.ends_with('.')))
+        })
+}
+
+/// Deletes the least recently written cache files until the directory fits.
+fn prune(dir: &Path, limit: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let m = e.metadata().ok()?;
+            Some((m.modified().ok()?, m.len(), e.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|f| f.1).sum();
+    files.sort();
+    for (_, len, path) in files {
+        if total <= limit {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total -= len;
+        }
+    }
+}
+
+/// A received file name may not escape the download folder or hit a reserved device name.
+pub fn safe_name(name: &str) -> String {
+    let clean: String =
+        name.chars().map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c }).take(150).collect();
+    let clean = clean.trim_matches([' ', '.']);
+    let stem = clean.split('.').next().unwrap_or_default().trim().to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")));
+    if clean.is_empty() {
+        "tep-zalo".into()
+    } else if reserved {
+        format!("_{clean}")
+    } else {
+        clean.into()
+    }
+}
+
+/// Key pair from the sync module, off the network thread.
+async fn new_keys(wasm: Arc<Vec<u8>>) -> Result<sync::Keys> {
+    let made = tokio::task::spawn_blocking(move || crate::zproto::ZProto::new(&wasm)?.key_pair());
+    made.await.map_err(|_| Error::Crypto("sync worker"))?
+}
+
+async fn login(cx: Shared) {
+    let result = async {
+        let mut shown = false;
+        for attempt in 0..QR_RENEWALS {
+            let client = Client::new(&crypto::new_imei(USER_AGENT)?, None)?;
+            let end = client
+                .login_qr(|e| {
+                    shown = true;
+                    cx.emit(match e {
+                        QrEvent::Code(png) => Event::Qr(png),
+                        QrEvent::Scanned { name } => Event::QrScanned(name),
+                    })
+                })
+                .await;
+            match end {
+                Ok(QrEnd::Done) => {
+                    return Ok(Session { imei: client.imei.to_string(), cookies: client.jar.export()? });
+                }
+                Ok(QrEnd::Expired) => {}
+                Ok(QrEnd::Declined) => return Err(Error::Other("Bạn đã từ chối đăng nhập trên điện thoại".into())),
+                // The first request sometimes fails for no stated reason; a fresh start goes through.
+                Err(Error::Api { .. }) if !shown && attempt == 0 => tokio::time::sleep(Duration::from_secs(2)).await,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Error::Other("Mã QR đã hết hạn, bấm để lấy mã mới".into()))
+    }
+    .await;
+    match result {
+        Ok(s) => {
+            let h = spawn_local(resume(cx.clone(), s));
+            cx.session.borrow_mut().push(h.abort_handle());
+        }
+        Err(e) => {
+            crate::log::write(format!("login stopped: {e}"));
+            cx.emit(Event::NeedLogin(Some(e.to_string())));
+        }
+    }
+}
+
+/// Opens the session, retrying for as long as the network is the problem.
+async fn resume(cx: Shared, session: Session) {
+    let mut delay = 1;
+    loop {
+        cx.emit(Event::Net(Net::Connecting));
+        match cx.sign_in(&session).await {
+            Ok(()) => break,
+            Err(Error::Http(e)) if e.status().is_none() => {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                delay = (delay * 2).min(60);
+            }
+            Err(e) => {
+                crate::log::write(format!("sign in failed: {e}"));
+                return cx.emit(Event::NeedLogin(Some(e.to_string())));
+            }
+        }
+    }
+    let sync = cx.clone();
+    let h = spawn_local(async move {
+        if let Err(e) = sync.sync_people().await {
+            sync.emit(Event::Notice(format!("Không đồng bộ được danh bạ: {e}")));
+        }
+    });
+    cx.session.borrow_mut().push(h.abort_handle());
+    let names = cx.clone();
+    let h = spawn_local(async move {
+        loop {
+            names.lookup.notified().await;
+            // Let a burst of messages pile up into one request.
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let _ = names.resolve_unknown().await;
+        }
+    });
+    cx.session.borrow_mut().push(h.abort_handle());
+    sockets(cx).await;
+}
+
+async fn sockets(cx: Shared) {
+    let Some(api) = cx.api() else { return };
+    let mut attempt = 0usize;
+    loop {
+        cx.emit(Event::Net(Net::Connecting));
+        let endpoints = &api.acc.sockets;
+        let Some(endpoint) = endpoints.get(attempt % endpoints.len().max(1)) else {
+            return cx.emit(Event::Notice("Máy chủ không cung cấp kênh realtime".into()));
+        };
+        let code = match socket::connect(&api.client, endpoint).await {
+            Ok((writer, reader)) => {
+                *cx.writer.lock().await = Some(writer);
+                let code = cx.pump(reader, api.acc.ping, &mut attempt).await;
+                if let Some(mut w) = cx.writer.lock().await.take() {
+                    w.close().await;
+                }
+                code
+            }
+            Err(_) => 1006,
+        };
+        crate::log::write(format!("socket closed: {code}"));
+        if matches!(code, socket::DUPLICATE | socket::KICKED) {
+            // Retrying at once would fight the other session forever.
+            cx.emit(Event::Net(Net::Replaced));
+            cx.reconnect.notified().await;
+            attempt = 0;
+            continue;
+        }
+        cx.emit(Event::Net(Net::Connecting));
+        let wait = Duration::from_secs(1 << attempt.min(5));
+        attempt += 1;
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = cx.reconnect.notified() => {}
+        }
+    }
+}
+
+impl Ctx {
+    fn emit(&self, e: Event) {
+        let _ = self.events.try_send(e);
+    }
+
+    fn api(&self) -> Option<Api> {
+        self.api.borrow().clone()
+    }
+
+    fn need_api(&self) -> Result<Api> {
+        self.api().ok_or_else(|| Error::Other("Chưa kết nối tới Zalo".into()))
+    }
+
+    fn session_path(&self) -> PathBuf {
+        self.dir.join("session.bin")
+    }
+
+    /// Client ids double as timestamps and must be unique per message.
+    fn next_cli(&self) -> u64 {
+        let id = now_ms().max(self.last_cli.get() + 1);
+        self.last_cli.set(id);
+        id
+    }
+
+    fn show_cached(&self) {
+        let me = self.store.get("me").and_then(|s| {
+            let v: Value = serde_json::from_str(&s).ok()?;
+            Some(Contact {
+                id: id_of(&v["id"]),
+                name: str_of(&v["name"]),
+                avatar: str_of(&v["avatar"]),
+                ..Default::default()
+            })
+        });
+        let Some(me) = me else { return };
+        self.me.set(me.id);
+        self.emit(Event::Me(me));
+        self.show_lists();
+    }
+
+    fn show_lists(&self) {
+        if let Ok(list) = self.store.convs() {
+            self.emit(Event::Convs(list));
+        }
+        if let (Ok(friends), Ok(groups)) = (self.store.contacts(Kind::User), self.store.contacts(Kind::Group)) {
+            self.emit(Event::Contacts { friends, groups });
+        }
+    }
+
+    fn show_conv(&self, t: Thread) {
+        if let Ok(Some(c)) = self.store.conv(t) {
+            self.emit(Event::Conv(c));
+        }
+    }
+
+    async fn sign_in(&self, session: &Session) -> Result<()> {
+        let mut client = Client::new(&session.imei, Some(&session.cookies))?;
+        let cached = self.store.get("web_version").and_then(|s| serde_json::from_str(&s).ok());
+        if let Some(found) = client.detect_version(cached).await {
+            client.api_version = found.1;
+            self.store.set("web_version", &serde_json::to_string(&found)?)?;
+        }
+        let acc = client.sign_in().await?;
+        let uid = acc.uid;
+        let api = Api { client, acc: Arc::new(acc) };
+        let me = api.me().await.unwrap_or_default();
+        let me = Contact { id: uid, ..me };
+
+        if self.store.get("uid").is_some_and(|old| old != uid.to_string()) {
+            self.store.wipe()?;
+        }
+        self.store.set("uid", &uid.to_string())?;
+        self.store.set("me", &serde_json::json!({ "id": uid, "name": me.name, "avatar": me.avatar }).to_string())?;
+        vault::save(&self.session_path(), &Session { imei: session.imei.clone(), cookies: api.client.jar.export()? })?;
+        self.me.set(uid);
+        *self.api.borrow_mut() = Some(api);
+        self.emit(Event::Me(me));
+        if self.store.get("synced").is_none() {
+            self.emit(Event::Sync(SyncState::Never));
+        }
+        self.show_lists();
+        Ok(())
+    }
+
+    async fn sync_people(&self) -> Result<()> {
+        let api = self.need_api()?;
+        self.store.set_contacts(Kind::User, &api.friends().await?)?;
+        self.show_lists();
+        let ids = api.group_ids().await?;
+        let mut groups = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(100) {
+            groups.extend(api.groups(chunk).await?.into_iter().map(|g| g.0));
+        }
+        self.store.set_contacts(Kind::Group, &groups)?;
+        // Cosmetic flags: a failure here keeps the last known state.
+        if let Ok(list) = api.pinned().await {
+            self.store.set_pinned(&list)?;
+        }
+        if let Ok(list) = api.muted().await {
+            self.store.set_muted(&list)?;
+        }
+        self.show_lists();
+        Ok(())
+    }
+
+    async fn logout(&self) {
+        for h in self.session.borrow_mut().drain(..) {
+            h.abort();
+        }
+        if let Some(mut w) = self.writer.lock().await.take() {
+            w.close().await;
+        }
+        let api = self.api.borrow_mut().take();
+        if let Some(api) = api {
+            // Best effort: local data goes away even when the server cannot be told.
+            let _ = tokio::time::timeout(Duration::from_secs(6), api.client.logout()).await;
+        }
+        self.me.set(0);
+        self.unknown.borrow_mut().clear();
+        self.drained.borrow_mut().clear();
+        self.archive.borrow_mut().clear();
+        let _ = std::fs::remove_file(self.session_path());
+        let _ = self.store.wipe();
+        prune(&self.dir.join("cache"), 0);
+        self.emit(Event::Convs(vec![]));
+        self.emit(Event::NeedLogin(None));
+    }
+
+    // ---- socket ----
+
+    /// Reads until the connection ends and returns its close code.
+    async fn pump(&self, mut reader: Reader, ping: Duration, attempt: &mut usize) -> u16 {
+        let mut timer = tokio::time::interval(ping.max(Duration::from_secs(5)));
+        timer.tick().await;
+        loop {
+            let frame = tokio::select! {
+                f = reader.next() => f,
+                _ = timer.tick() => {
+                    let mut w = self.writer.lock().await;
+                    match w.as_mut() {
+                        Some(w) => match w.ping().await { Ok(()) => continue, Err(_) => return 1006 },
+                        _ => return 1006,
+                    }
+                }
+            };
+            match frame {
+                Frame::Closed(code) => return code,
+                Frame::Ready => {
+                    *attempt = 0;
+                    crate::log::write("socket ready");
+                    self.emit(Event::Net(Net::Online));
+                    if let Some(w) = self.writer.lock().await.as_mut() {
+                        for (i, group) in [(0, false), (1, true)] {
+                            if w.request_recent(i, group, 0).await.is_err() {
+                                return 1006;
+                            }
+                        }
+                    }
+                }
+                Frame::Data { cmd, code, data, .. } if (590..=592).contains(&cmd) => self.answered(cmd, code, data),
+                Frame::Data { cmd, sub, data, .. } => {
+                    if let Err(e) = self.frame(cmd, sub, data) {
+                        crate::log::write(format!("frame {cmd}/{sub}: {e}"));
+                        self.emit(Event::Notice(e.to_string()));
+                    }
+                }
+            }
+        }
+    }
+
+    fn frame(&self, cmd: u16, sub: u8, data: Value) -> Result<()> {
+        let list = |k: &str| data[k].as_array().map(Vec::as_slice).unwrap_or_default();
+        match (cmd, sub) {
+            (501 | 551, 0) => self.incoming(list("msgs"), Kind::User, true),
+            (521, 0) => self.incoming(list("groupMsgs"), Kind::Group, true),
+            (510, 1) => self.incoming(list("msgs"), Kind::User, false),
+            (511, 1) => self.incoming(list("groupMsgs"), Kind::Group, false),
+            (610..=612, _) => {
+                let sets = [("reacts", Kind::User), ("reactGroups", Kind::Group)];
+                sets.iter()
+                    .try_for_each(|(k, kind)| list(k).iter().try_for_each(|r| self.reaction(r, *kind, cmd == 612)))
+            }
+            (601, 0) => {
+                list("controls").iter().for_each(|c| self.control(&c["content"]));
+                Ok(())
+            }
+            (602, 0) => {
+                list("actions").iter().for_each(|a| self.typing(a));
+                Ok(())
+            }
+            (502, 0) => {
+                for d in list("delivereds") {
+                    let uid = id_of(&d["deliveredUids"][0]);
+                    self.receipt(Thread { kind: Kind::User, id: uid }, d, Status::Delivered)?;
+                }
+                list("seens")
+                    .iter()
+                    .try_for_each(|s| self.receipt(Thread { kind: Kind::User, id: id_of(&s["idTo"]) }, s, Status::Seen))
+            }
+            (522, 0) => {
+                for (k, status) in [("delivereds", Status::Delivered), ("groupSeens", Status::Seen)] {
+                    for d in list(k) {
+                        self.receipt(Thread { kind: Kind::Group, id: id_of(&d["groupId"]) }, d, status)?;
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn incoming(&self, raw: &[Value], kind: Kind, live: bool) -> Result<()> {
+        let me = self.me.get();
+        let mut touched = HashSet::new();
+        let mut fresh = vec![];
+        self.store.batch(|store| {
+            for (t, m) in raw.iter().filter_map(|r| parse_message(r, kind, me)) {
+                touched.insert(t);
+                match m {
+                    Ok(m) => {
+                        let unread = live && m.from != me;
+                        if m.from == me && live {
+                            // Answered from another device.
+                            store.ensure_conv(t)?;
+                            store.read(t)?;
+                        }
+                        if store.put_msg(t, &m, unread)? {
+                            fresh.push((t, m));
+                        } else if m.from == me {
+                            self.emit(Event::Sent { thread: t, cli: m.cli_id, id: m.id });
+                            if let Some(msg) = store.msg(t, m.id)? {
+                                self.emit(Event::Updated { thread: t, msg });
+                            }
+                        }
+                    }
+                    Err(id) => {
+                        store.recall(t, id)?;
+                        if let Some(msg) = store.msg(t, id)? {
+                            self.emit(Event::Updated { thread: t, msg });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for t in touched {
+            self.show_conv(t);
+            self.identify(t);
+        }
+        for (thread, msg) in fresh {
+            self.emit(Event::Message { thread, msg, live });
+        }
+        Ok(())
+    }
+
+    /// Queues a profile lookup for a thread we have no name for.
+    fn identify(&self, t: Thread) {
+        if matches!(self.store.contact(t), Ok(Some(_))) || !self.unknown.borrow_mut().insert(t) {
+            return;
+        }
+        self.lookup.notify_one();
+    }
+
+    /// Resolves the queued unknown threads, one request per kind.
+    async fn resolve_unknown(&self) -> Result<()> {
+        let api = self.need_api()?;
+        let ids: Vec<Thread> = self.unknown.borrow_mut().drain().collect();
+        for kind in [Kind::User, Kind::Group] {
+            let ids: Vec<u64> = ids.iter().filter(|t| t.kind == kind).map(|t| t.id).collect();
+            if ids.is_empty() {
+                continue;
+            }
+            let found = match kind {
+                Kind::User => api.users(&ids).await?,
+                Kind::Group => api.groups(&ids).await?.into_iter().map(|g| g.0).collect(),
+            };
+            for id in ids {
+                let t = Thread { kind, id };
+                // An empty entry records that the server does not know this id, so it is not asked again.
+                let c = found.iter().find(|c| c.id == id).cloned().unwrap_or(Contact { id, ..Default::default() });
+                self.store.put_contact(kind, &c)?;
+                self.show_conv(t);
+            }
+        }
+        Ok(())
+    }
+
+    fn reaction(&self, raw: &Value, kind: Kind, live: bool) -> Result<()> {
+        let me = self.me.get();
+        let (from, to) = (id_of(&raw["uidFrom"]), id_of(&raw["idTo"]));
+        let id = if kind == Kind::Group || from == 0 || from == me { to } else { from };
+        let c = unwrap_json(&raw["content"]);
+        let msg_id = id_of(&c["rMsg"][0]["gMsgID"]);
+        if id == 0 || msg_id == 0 {
+            return Ok(());
+        }
+        let t = Thread { kind, id };
+        let icon = if int_of(&c["rType"]) < 0 { String::new() } else { str_of(&c["rIcon"]) };
+        self.store.react(t, msg_id, if from == 0 { me } else { from }, &icon)?;
+        if live && let Some(msg) = self.store.msg(t, msg_id)? {
+            self.emit(Event::Updated { thread: t, msg });
+        }
+        Ok(())
+    }
+
+    fn control(&self, c: &Value) {
+        if c["act_type"] == "transfer_sync2" {
+            if let Some(tx) = self.sync_events.borrow().as_ref() {
+                let _ = tx.send((str_of(&c["act"]), unwrap_json(&c["data"])));
+            }
+            return;
+        }
+        if c["act_type"] != "file_done" {
+            return;
+        }
+        let (id, url) = (str_of(&c["fileId"]), str_of(&c["data"]["url"]));
+        match self.waiting.borrow_mut().remove(&id) {
+            Some(tx) => drop(tx.send(url)),
+            None => {
+                let mut done = self.finished.borrow_mut();
+                // Uploads from other devices land here too; nobody will claim those.
+                if done.len() > 64 {
+                    done.clear();
+                }
+                done.insert(id, url);
+            }
+        }
+    }
+
+    fn typing(&self, a: &Value) {
+        if a["act_type"] != "typing" {
+            return;
+        }
+        let Ok(d) = serde_json::from_str::<Value>(&format!("{{{}}}", str_of(&a["data"]))) else { return };
+        let uid = id_of(&d["uid"]);
+        let thread = match a["act"].as_str() {
+            Some("gtyping") => Thread { kind: Kind::Group, id: id_of(&d["gid"]) },
+            _ => Thread { kind: Kind::User, id: uid },
+        };
+        let name = self.store.contact(Thread { kind: Kind::User, id: uid }).ok().flatten().map(|c| c.name);
+        self.emit(Event::Typing { thread, name: name.unwrap_or_default() });
+    }
+
+    fn receipt(&self, t: Thread, raw: &Value, status: Status) -> Result<()> {
+        let id = [id_of(&raw["realMsgId"]), id_of(&raw["msgId"])].into_iter().find(|i| *i != 0).unwrap_or(0);
+        let mine = raw["seenUids"].as_array().is_some_and(|l| l.len() == 1 && id_of(&l[0]) == self.me.get());
+        if t.id == 0 || id == 0 || mine {
+            return Ok(());
+        }
+        self.store.receipt(t, self.me.get(), id, status)?;
+        self.emit(Event::Receipt { thread: t, id, status });
+        Ok(())
+    }
+
+    // ---- history sync ----
+
+    /// Sends a request over the socket and waits for its answer.
+    async fn ask(&self, cmd: u16, data: Value, wait: Duration) -> Result<Value> {
+        let id = format!("req_{}", self.request_id.replace(self.request_id.get() + 1) + 100);
+        let (tx, rx) = oneshot::channel();
+        // The answer may omit the id, so the command is part of the key.
+        let key = format!("{cmd}:{id}");
+        self.requests.borrow_mut().insert(key.clone(), tx);
+        let sent = match self.writer.lock().await.as_mut() {
+            Some(w) => w.send(cmd, 0, &serde_json::json!({ "data": data, "reqId": id })).await,
+            None => Err(Error::Other("Chưa kết nối tới Zalo".into())),
+        };
+        let answer = match sent {
+            Ok(()) => tokio::time::timeout(wait, rx).await,
+            Err(e) => {
+                self.requests.borrow_mut().remove(&key);
+                return Err(e);
+            }
+        };
+        self.requests.borrow_mut().remove(&key);
+        let Ok(Ok((code, data))) = answer else { return Err(Error::Other("Máy chủ không trả lời".into())) };
+        match if code != 0 { code } else { int_of(&data["err"]) } {
+            0 => Ok(data),
+            code => Err(Error::Api { code, message: "Máy chủ từ chối yêu cầu đồng bộ".into() }),
+        }
+    }
+
+    fn answered(&self, cmd: u16, code: i64, data: Value) {
+        let mut waiting = self.requests.borrow_mut();
+        let exact = format!("{cmd}:{}", str_of(&data["reqId"]));
+        let prefix = format!("{cmd}:");
+        let key = if waiting.contains_key(&exact) {
+            Some(exact)
+        } else {
+            waiting.keys().find(|k| k.starts_with(&prefix)).cloned()
+        };
+        if let Some(tx) = key.and_then(|k| waiting.remove(&k)) {
+            let inner = if data["data"].is_object() { data["data"].clone() } else { data };
+            let _ = tx.send((code, inner));
+        }
+    }
+
+    fn syncing(&self, s: SyncState) {
+        crate::log::write(format!("sync: {s:?}"));
+        self.emit(Event::Sync(s));
+    }
+
+    async fn sync_history(self: &Rc<Self>) -> Result<()> {
+        if self.sync_events.borrow().is_some() {
+            return Ok(());
+        }
+        match self.run_sync().await {
+            Ok((conversations, messages)) => {
+                self.store.set("synced", "1")?;
+                self.syncing(SyncState::Done { conversations, messages });
+            }
+            Err(e) => self.syncing(SyncState::Failed(e.to_string())),
+        }
+        *self.sync_events.borrow_mut() = None;
+        Ok(())
+    }
+
+    async fn run_sync(self: &Rc<Self>) -> Result<(usize, usize)> {
+        let api = self.need_api()?;
+        self.syncing(SyncState::Working("Đang chuẩn bị đồng bộ…".into()));
+        let wasm = Arc::new(sync::download_module(&api.client).await?);
+        let identity = Arc::new(new_keys(wasm.clone()).await?);
+        let from = now_ms().saturating_sub(SYNC_DAYS * 86_400_000);
+
+        let all =
+            serde_json::json!([{ "partition": "", "from": from, "to": 9_007_199_254_740_991u64, "limit": i32::MAX }]);
+        let mut convs = HashMap::new();
+        for chunk in self.sync_session(&wasm, &identity, "conversation", all, 0).await? {
+            convs.extend(sync::conversations(&chunk)?.into_iter().map(|c| (c.partition.clone(), c)));
+        }
+        let mut convs: Vec<_> = convs.into_values().collect();
+        convs.sort_by_key(|c| -c.last_ts);
+        let (total, mut messages) = (convs.len(), 0);
+        self.syncing(SyncState::Progress { done: 0, total, messages });
+
+        let mut ids = HashMap::new();
+        for (i, part) in convs.chunks(30).enumerate() {
+            let queries: Vec<Value> = part
+                .iter()
+                .map(|c| serde_json::json!({ "partition": c.partition, "from": from, "to": c.last_ts, "limit": i32::MAX }))
+                .collect();
+            let chunks = self.sync_session(&wasm, &identity, "message", queries.into(), i as u32 + 1).await?;
+            messages += self.keep(&api, part, chunks, &mut ids).await?;
+            self.show_lists();
+            self.syncing(SyncState::Progress { done: ((i + 1) * 30).min(total), total, messages });
+        }
+        Ok((total, messages))
+    }
+
+    /// One request to the phone: ask, collect what it uploads, decrypt.
+    async fn sync_session(
+        &self,
+        wasm: &Arc<Vec<u8>>,
+        identity: &Arc<sync::Keys>,
+        kind: &str,
+        queries: Value,
+        index: u32,
+    ) -> Result<Vec<Vec<u8>>> {
+        let ephemeral = Arc::new(new_keys(wasm.clone()).await?);
+        let mut rnd = [0; 16];
+        getrandom::fill(&mut rnd).map_err(|_| Error::Crypto("rng"))?;
+        let sync_id = hex::encode(rnd);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        *self.sync_events.borrow_mut() = Some(tx);
+
+        let collected = async {
+            let ask = sync::request(&sync_id, kind, queries, index, identity, &ephemeral);
+            self.ask(590, ask, Duration::from_secs(12)).await?;
+            let (mut wait, mut woken) = (CONFIRM, false);
+            let (mut files, mut count) = (std::collections::BTreeMap::new(), None);
+            while count != Some(files.len()) {
+                let Ok(Some((act, data))) = tokio::time::timeout(wait, rx.recv()).await else {
+                    return Err(Error::Other(
+                        "Điện thoại không phản hồi. Hãy mở Zalo trên điện thoại rồi thử lại".into(),
+                    ));
+                };
+                if str_of(&data["syncId"]) != sync_id {
+                    continue;
+                }
+                if act == "transfer_status" {
+                    let status = int_of(&data["status"]);
+                    crate::log::write(format!("sync device status {status}"));
+                    if let Some(why) = sync::device_error(status) {
+                        return Err(Error::Other(why.into()));
+                    }
+                    wait = match status {
+                        2 | 3 => CONFIRM,
+                        _ => BATCH,
+                    };
+                    if status == 3 {
+                        let text = "Mở Zalo trên điện thoại và đồng ý đồng bộ tin nhắn";
+                        self.syncing(SyncState::Working(text.into()));
+                    }
+                    if status == 2 && !std::mem::replace(&mut woken, true) {
+                        self.syncing(SyncState::Working("Đang gọi Zalo trên điện thoại, hãy mở ứng dụng lên".into()));
+                        let wake = serde_json::json!({ "syncId": sync_id, "toDevice": 0 });
+                        let _ = self.ask(592, wake, Duration::from_secs(3)).await;
+                    }
+                } else if let Some((idx, last, file)) = sync::batch(&data) {
+                    files.insert(idx, file);
+                    if last {
+                        count = Some(idx as usize + 1);
+                    }
+                    wait = BATCH;
+                }
+            }
+            Ok(files)
+        }
+        .await;
+
+        let reason = if collected.is_ok() { 1 } else { 2 };
+        let release = serde_json::json!({ "syncId": sync_id, "toDevice": 0, "reason": reason });
+        let _ = self.ask(591, release, Duration::from_secs(3)).await;
+
+        let mut files = vec![];
+        for (idx, file) in collected? {
+            match file {
+                Ok((url, keys)) => files.push((keys, self.sync_file(&url).await?)),
+                // The phone could not read this part; the rest is still good.
+                Err(code) => crate::log::write(format!("sync batch {idx} failed: {code}")),
+            }
+        }
+        let (wasm, identity) = (wasm.clone(), identity.clone());
+        let open = tokio::task::spawn_blocking(move || sync::unpack(&wasm, &files, &identity, &ephemeral));
+        open.await.map_err(|_| Error::Crypto("sync worker"))?
+    }
+
+    async fn sync_file(&self, url: &str) -> Result<Vec<u8>> {
+        let mut res = self.media.get(url).send().await?.error_for_status()?;
+        let mut buf = vec![];
+        while let Some(chunk) = res.chunk().await? {
+            if buf.len() + chunk.len() > SYNC_LIMIT {
+                return Err(Error::Other("Dữ liệu đồng bộ quá lớn".into()));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(buf)
+    }
+
+    /// Stores one group of synced conversations and returns how many messages were new.
+    async fn keep(
+        &self,
+        api: &Api,
+        convs: &[sync::Conversation],
+        chunks: Vec<Vec<u8>>,
+        ids: &mut HashMap<String, u64>,
+    ) -> Result<usize> {
+        let mut parts = vec![];
+        for chunk in &chunks {
+            parts.extend(sync::messages(chunk)?);
+        }
+        let raws = || parts.iter().flat_map(|p| &p.1);
+        let mut noised: HashSet<String> = convs.iter().map(|c| c.id.clone()).collect();
+        noised.extend(raws().map(|r| r.sender.clone()));
+        noised.extend(raws().filter_map(|r| r.quote.as_ref().map(|q| q.0.clone())));
+        noised.retain(|n| !n.is_empty() && !ids.contains_key(n));
+        for some in noised.into_iter().collect::<Vec<_>>().chunks(50) {
+            ids.extend(api.resolve_ids(some).await?);
+        }
+
+        let senders: HashSet<u64> = raws().filter_map(|r| ids.get(&r.sender).copied()).collect();
+        let mut names = HashMap::new();
+        let mut unknown = vec![];
+        for id in senders {
+            match self.store.contact(Thread { kind: Kind::User, id })? {
+                Some(c) => drop(names.insert(id, c.name)),
+                None => unknown.push(id),
+            }
+        }
+        for some in unknown.chunks(50) {
+            // Names are decoration: a failed lookup must not lose the messages.
+            for c in api.users(some).await.unwrap_or_default() {
+                self.store.put_contact(Kind::User, &c)?;
+                names.insert(c.id, c.name);
+            }
+        }
+
+        let me = self.me.get();
+        self.store.batch(|s| {
+            let mut n = 0;
+            for (partition, list) in parts {
+                let Some((kind, noised)) = partition.split_once('/') else { continue };
+                let Some(id) = ids.get(noised).copied() else { continue };
+                let t = Thread { kind: if kind == "group" { Kind::Group } else { Kind::User }, id };
+                for m in list.into_iter().filter_map(|r| sync::to_message(r, me, ids, &names)) {
+                    n += s.put_msg(t, &m, false)? as usize;
+                }
+                self.identify(t);
+            }
+            Ok(n)
+        })
+    }
+
+    // ---- commands ----
+
+    async fn handle(self: &Rc<Self>, cmd: Cmd) -> Result<()> {
+        match cmd {
+            Cmd::StartQr | Cmd::Logout => unreachable!("handled by the run loop"),
+            Cmd::Open(t) => self.open_thread(t).await,
+            Cmd::Older(t, ts, id) => self.older(t, ts, id).await,
+            Cmd::SendText { thread, text, quote, mentions } => self.send_text(thread, text, quote, mentions).await,
+            Cmd::SendFiles(t, files) => self.send_files(t, files).await,
+            Cmd::SendSticker(t, s) => {
+                let body = Body::Sticker { id: s.id, cate: s.cate, kind: s.kind };
+                let cli = self.pending(t, body, "chat.sticker", None)?;
+                let api = self.need_api();
+                let res = match api {
+                    Ok(api) => api.send_sticker(t, cli, &s).await,
+                    Err(e) => Err(e),
+                };
+                self.settle(t, cli, res)
+            }
+            Cmd::Retry(t, cli) => self.retry(t, cli).await,
+            Cmd::Discard(t, cli) => {
+                self.store.discard(t, cli)?;
+                self.emit(Event::Discarded { thread: t, cli });
+                Ok(())
+            }
+            Cmd::React(t, id, code) => {
+                let api = self.need_api()?;
+                let Some(m) = self.store.msg(t, id)? else { return Ok(()) };
+                let rtype = crate::REACTIONS.iter().find(|r| r.0 == code).map_or(-1, |r| r.1 as i32);
+                api.react(t, &m, code, rtype).await?;
+                self.store.react(t, id, self.me.get(), code)?;
+                if let Some(msg) = self.store.msg(t, id)? {
+                    self.emit(Event::Updated { thread: t, msg });
+                }
+                Ok(())
+            }
+            Cmd::Recall(t, id) => {
+                let Some(m) = self.store.msg(t, id)? else { return Ok(()) };
+                self.need_api()?.undo(t, id, m.cli_id).await?;
+                self.store.recall(t, id)?;
+                if let Some(msg) = self.store.msg(t, id)? {
+                    self.emit(Event::Updated { thread: t, msg });
+                }
+                self.show_conv(t);
+                Ok(())
+            }
+            Cmd::Typing(t) => {
+                // Best effort: a lost typing hint is not worth telling anyone about.
+                if let Some(api) = self.api() {
+                    let _ = api.typing(t).await;
+                }
+                Ok(())
+            }
+            Cmd::Seen(t) => self.seen(t).await,
+            Cmd::Members(group) => self.members(group).await,
+            Cmd::Jump(t, id) => {
+                let Some(m) = self.store.msg(t, id)? else {
+                    return Err(Error::Other("Tin nhắn này chưa được lưu trên máy".into()));
+                };
+                let mut msgs = self.store.page(t, Some((m.ts, m.id)), PAGE)?;
+                let after = self.store.page_from(t, (m.ts, m.id), PAGE * 2)?;
+                let more = after.len() as u32 == PAGE * 2;
+                msgs.extend(after);
+                self.emit(Event::Around { thread: t, msgs, focus: id, more });
+                Ok(())
+            }
+            Cmd::Sync => self.sync_history().await,
+            Cmd::Pin(t, on) => {
+                self.need_api()?.pin(t, on).await?;
+                self.store.flag(t, Some(on), None)?;
+                self.show_conv(t);
+                Ok(())
+            }
+            Cmd::Mute(t, on) => {
+                self.need_api()?.mute(t, on).await?;
+                self.store.flag(t, None, Some(on))?;
+                self.show_conv(t);
+                Ok(())
+            }
+            Cmd::Search(query) => {
+                let hits = self.store.search(&query, 50)?;
+                self.emit(Event::Search { query, hits });
+                Ok(())
+            }
+            Cmd::Stickers(keyword) => self.stickers(keyword).await,
+            Cmd::StickerUrl(id) => {
+                let url = match self.store.sticker(id) {
+                    Some(u) => u,
+                    None => {
+                        let s = self.need_api()?.sticker(id).await?;
+                        self.store.put_sticker(id, &s.url)?;
+                        s.url
+                    }
+                };
+                self.emit(Event::StickerUrl(id, url));
+                Ok(())
+            }
+            Cmd::Fetch(url, tx) => {
+                let _ = tx.send(self.fetch(&url).await);
+                Ok(())
+            }
+            Cmd::Download { url, name, open } => {
+                let path = self.download(&url, &name).await?;
+                self.emit(Event::Downloaded { path, open });
+                Ok(())
+            }
+            Cmd::Reconnect => {
+                self.reconnect.notify_one();
+                Ok(())
+            }
+        }
+    }
+
+    async fn open_thread(&self, t: Thread) -> Result<()> {
+        let local = self.store.page(t, None, PAGE)?;
+        let enough = local.len() as u32 == PAGE || t.kind == Kind::User;
+        self.emit(Event::Page { thread: t, msgs: local, older: false, end: t.kind == Kind::User && !enough });
+        if t.kind == Kind::Group && self.api().is_some() && self.pull_group(t, 0).await? > 0 {
+            let msgs = self.store.page(t, None, PAGE)?;
+            self.emit(Event::Page { thread: t, msgs, older: false, end: false });
+            self.show_conv(t);
+        }
+        Ok(())
+    }
+
+    async fn older(&self, t: Thread, ts: i64, id: u64) -> Result<()> {
+        let mut msgs = self.store.page(t, Some((ts, id)), PAGE)?;
+        let can_pull = t.kind == Kind::Group && self.api().is_some();
+        if (msgs.len() as u32) < PAGE && can_pull && !self.drained.borrow().contains(&t.id) {
+            let oldest = msgs.first().map_or(id, |m| m.id);
+            self.pull_group(t, oldest).await?;
+            msgs = self.store.page(t, Some((ts, id)), PAGE)?;
+        }
+        let end = (msgs.len() as u32) < PAGE && (!can_pull || self.drained.borrow().contains(&t.id));
+        self.emit(Event::Page { thread: t, msgs, older: true, end });
+        Ok(())
+    }
+
+    /// Fetches one page of group history into the store and returns how many messages were new.
+    async fn pull_group(&self, t: Thread, before: u64) -> Result<usize> {
+        let mut cursor = before;
+        for _ in 0..4 {
+            let (new, next) = self.pull_group_page(t, cursor).await?;
+            match next {
+                Some(next) if new == 0 && next != cursor => cursor = next,
+                _ => return Ok(new),
+            }
+        }
+        Ok(0)
+    }
+
+    /// One request. Returns the new messages and, when more exist, where to go on.
+    async fn pull_group_page(&self, t: Thread, before: u64) -> Result<(usize, Option<u64>)> {
+        let api = self.need_api()?;
+        let old = before != 0 && self.archive.borrow().contains(&t.id);
+        let v = match api.group_history(t.id, before, old).await {
+            Ok(v) => v,
+            // -69: the server has nothing more for this request.
+            Err(Error::Api { code: -69, .. }) => {
+                self.drained.borrow_mut().insert(t.id);
+                return Ok((0, None));
+            }
+            Err(e) => return Err(e),
+        };
+        let more = int_of(&v["hasMore"]) == 1;
+        if !more {
+            self.drained.borrow_mut().insert(t.id);
+        }
+        if int_of(&v["isOld"]) == 1 {
+            self.archive.borrow_mut().insert(t.id);
+        }
+        let me = self.me.get();
+        let raw = v["groupMsgs"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let new = self.store.batch(|s| {
+            let mut n = 0;
+            for (t, m) in raw.iter().filter_map(|r| parse_message(r, Kind::Group, me)) {
+                if let Ok(m) = m {
+                    n += s.put_msg(t, &m, false)? as usize;
+                }
+            }
+            Ok(n)
+        })?;
+        Ok((new, Some(id_of(&v["lastMsgId"])).filter(|id| more && *id != 0)))
+    }
+
+    /// Stores and shows an outgoing message before the network is involved.
+    fn pending(&self, t: Thread, body: Body, msg_type: &str, quote: Option<Box<Quote>>) -> Result<u64> {
+        let cli = self.next_cli();
+        let msg = Message {
+            id: 0,
+            cli_id: cli,
+            from: self.me.get(),
+            from_name: String::new(),
+            ts: cli as i64,
+            msg_type: msg_type.into(),
+            body,
+            quote,
+            status: Status::Sending,
+            reacts: vec![],
+        };
+        self.store.put_msg(t, &msg, false)?;
+        self.emit(Event::Message { thread: t, msg, live: false });
+        self.show_conv(t);
+        Ok(cli)
+    }
+
+    /// Records the outcome of a send. The failed row itself tells the user, along with the reason.
+    fn settle(&self, t: Thread, cli: u64, res: Result<u64>) -> Result<()> {
+        let id = *res.as_ref().unwrap_or(&0);
+        self.store.sent(t, cli, id)?;
+        self.emit(Event::Sent { thread: t, cli, id });
+        res.map(drop)
+    }
+
+    async fn send_text(
+        &self,
+        t: Thread,
+        text: String,
+        quote: Option<u64>,
+        mentions: Vec<(u64, usize, usize)>,
+    ) -> Result<()> {
+        let quoted = quote.map(|id| self.store.msg(t, id)).transpose()?.flatten();
+        let q = quoted.as_ref().map(|m| {
+            Box::new(Quote { owner: m.from, msg_id: m.id, name: m.from_name.clone(), text: m.body.preview() })
+        });
+        let cli = self.pending(t, Body::Text { text: text.clone() }, "webchat", q)?;
+        let res = match self.need_api() {
+            Ok(api) => api.send_text(t, cli, &text, quoted.as_ref(), &mentions).await,
+            Err(e) => Err(e),
+        };
+        self.settle(t, cli, res)
+    }
+
+    async fn retry(&self, t: Thread, cli: u64) -> Result<()> {
+        let Some(m) = self.store.pending(t, cli)? else { return Ok(()) };
+        match m.body {
+            Body::Text { text } => {
+                self.store.discard(t, cli)?;
+                self.emit(Event::Discarded { thread: t, cli });
+                self.send_text(t, text, m.quote.map(|q| q.msg_id), vec![]).await
+            }
+            _ => Err(Error::Other("Hãy chọn lại tệp để gửi".into())),
+        }
+    }
+
+    async fn send_files(&self, t: Thread, files: Vec<PathBuf>) -> Result<()> {
+        for path in files {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let size = std::fs::metadata(&path).map_or(0, |m| m.len());
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let image = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp");
+            let url = format!("local:{}", self.next_cli());
+            let (body, kind) = match imagesize::size(&path) {
+                Ok(d) if image => {
+                    let (w, h) = (d.width as u32, d.height as u32);
+                    (Body::Photo { thumb: url.clone(), url: url.clone(), w, h, caption: String::new() }, "chat.photo")
+                }
+                _ => (Body::File { url: url.clone(), name, size }, "share.file"),
+            };
+            self.local.borrow_mut().insert(url, path.clone());
+            let cli = self.pending(t, body, kind, None)?;
+            let res = self.send_file(t, cli, &path).await;
+            self.settle(t, cli, res)?;
+        }
+        Ok(())
+    }
+
+    async fn send_file(&self, t: Thread, cli: u64, path: &Path) -> Result<u64> {
+        let api = self.need_api()?;
+        let mut up = api.upload(t, cli, path).await?;
+        if let Some(id) = up.wait_for.take() {
+            let ready = self.finished.borrow_mut().remove(&id);
+            let url = match ready {
+                Some(u) => u,
+                None => {
+                    let (tx, rx) = oneshot::channel();
+                    self.waiting.borrow_mut().insert(id.clone(), tx);
+                    let got = tokio::time::timeout(Duration::from_secs(120), rx).await;
+                    self.waiting.borrow_mut().remove(&id);
+                    got.ok().and_then(|r| r.ok()).ok_or_else(|| Error::Other("Máy chủ xử lý tệp quá lâu".into()))?
+                }
+            };
+            up.params.insert("fileUrl".into(), url.into());
+        }
+        api.send_uploaded(t, up).await
+    }
+
+    async fn seen(&self, t: Thread) -> Result<()> {
+        self.store.read(t)?;
+        self.show_conv(t);
+        let me = self.me.get();
+        let (Some(api), Some(m)) = (self.api(), self.store.last_incoming(t, me)?) else { return Ok(()) };
+        // Best effort: the next message repeats it.
+        let _ = api.seen(t, &m, me).await;
+        Ok(())
+    }
+
+    async fn members(&self, group: u64) -> Result<()> {
+        let Some(api) = self.api() else { return Ok(()) };
+        let ids = api.groups(&[group]).await?.pop().map(|g| g.1).unwrap_or_default();
+        let mut list = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(100) {
+            list.extend(api.members(chunk).await?);
+        }
+        list.sort_by_cached_key(|c| c.name.to_lowercase());
+        self.emit(Event::Members { group, list });
+        Ok(())
+    }
+
+    async fn stickers(&self, keyword: String) -> Result<()> {
+        let api = self.need_api()?;
+        let ids = api.sticker_search(&keyword).await?;
+        let found = futures_util::future::join_all(ids.iter().take(24).map(|id| api.sticker(*id))).await;
+        let list: Vec<_> = found.into_iter().flatten().filter(|s| !s.url.is_empty()).collect();
+        self.store.batch(|s| list.iter().try_for_each(|k| s.put_sticker(k.id, &k.url)))?;
+        self.emit(Event::Stickers(list));
+        Ok(())
+    }
+
+    // ---- media ----
+
+    async fn fetch(&self, url: &str) -> Option<Vec<u8>> {
+        // Only files this session is sending; a `local:` url from the network finds nothing here.
+        let own = self.local.borrow().get(url).cloned();
+        if let Some(path) = own {
+            return std::fs::read(path).ok();
+        }
+        let path = self.dir.join("cache").join(crypto::md5_hex(url));
+        if let Ok(hit) = std::fs::read(&path) {
+            return Some(hit);
+        }
+        let url = url::Url::parse(url).ok().filter(media_allowed)?;
+        let _slot = self.media_slots.acquire().await.ok()?;
+        let mut res = self.media.get(url).send().await.ok()?.error_for_status().ok()?;
+        let mut buf = Vec::with_capacity(res.content_length().unwrap_or(0).min(MEDIA_LIMIT as u64) as usize);
+        while let Some(chunk) = res.chunk().await.ok()? {
+            if buf.len() + chunk.len() > MEDIA_LIMIT {
+                return None;
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        // A cache that cannot be written just means another download.
+        let _ = std::fs::write(path, &buf);
+        Some(buf)
+    }
+
+    async fn download(&self, url: &str, name: &str) -> Result<PathBuf> {
+        use std::io::Write;
+        let url = url::Url::parse(url).ok().filter(media_allowed);
+        let url = url.ok_or_else(|| Error::Other("Tệp nằm ngoài máy chủ Zalo".into()))?;
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+        let dir = home.map(PathBuf::from).unwrap_or_else(|| self.dir.clone()).join("Downloads");
+        std::fs::create_dir_all(&dir)?;
+        let name = safe_name(name);
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((s, e)) => (s.to_owned(), format!(".{e}")),
+            None => (name.clone(), String::new()),
+        };
+        let mut res = self.media.get(url).timeout(Duration::from_secs(1800)).send().await?.error_for_status()?;
+        let mut n = 0;
+        // create_new: never overwrite a file the user already has.
+        let (path, mut file) = loop {
+            let path = dir.join(if n == 0 { name.clone() } else { format!("{stem} ({n}){ext}") });
+            match std::fs::File::create_new(&path) {
+                Ok(f) => break (path, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 999 => n += 1,
+                Err(e) => return Err(e.into()),
+            }
+        };
+        let copied: Result<()> = async {
+            while let Some(chunk) = res.chunk().await? {
+                file.write_all(&chunk)?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = copied {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        // Mark of the web, so Windows warns before running what a contact sent.
+        #[cfg(windows)]
+        {
+            let mut stream = path.clone().into_os_string();
+            stream.push(":Zone.Identifier");
+            let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
+        }
+        Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names_stay_in_the_folder() {
+        assert_eq!(safe_name("..\\..\\evil.exe"), "_.._evil.exe");
+        assert_eq!(safe_name("a/b:c?.txt"), "a_b_c_.txt");
+        assert_eq!(safe_name(" .. "), "tep-zalo");
+        assert_eq!(safe_name("con.txt"), "_con.txt");
+        assert_eq!(safe_name("LPT1"), "_LPT1");
+        assert_eq!(safe_name("báo cáo.pdf"), "báo cáo.pdf");
+    }
+
+    #[test]
+    fn media_hosts() {
+        let ok = |u: &str| media_allowed(&u.parse().unwrap());
+        assert!(ok("https://f20-zpc.zdn.vn/jpg/1.jpg"));
+        assert!(ok("https://s120-ava-talk.zadn.vn/x"));
+        assert!(!ok("http://f20-zpc.zdn.vn/x"));
+        assert!(!ok("https://192.168.1.1/x"));
+        assert!(!ok("https://zdn.vn.evil.com/x"));
+        assert!(!ok("https://evildlfl.vn/x"));
+    }
+
+    #[test]
+    fn prune_drops_oldest_first() {
+        let dir = std::env::temp_dir().join(format!("zalo-prune-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["a", "b", "c"] {
+            std::fs::write(dir.join(n), [0; 10]).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        prune(&dir, 20);
+        assert!(!dir.join("a").exists() && dir.join("b").exists() && dir.join("c").exists());
+        prune(&dir, 0);
+        assert!(!dir.join("c").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

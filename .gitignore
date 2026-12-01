@@ -1,0 +1,6 @@
+/target
+*.db
+*.db-*
+*.log
+*.zip
+session.bin

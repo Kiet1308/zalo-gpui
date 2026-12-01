@@ -1,0 +1,240 @@
+//! Small text helpers: search folding, link detection and time labels.
+
+use chrono::{DateTime, Datelike, FixedOffset, Local, Offset, TimeZone, Utc};
+use std::{cell::Cell, ops::Range};
+
+/// Lowercases and strips Vietnamese marks, so "dang" finds "Đặng".
+pub fn fold(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).filter_map(fold_char).collect()
+}
+
+/// Where `query` (already folded) occurs in `text`, ignoring case and marks.
+pub fn find_folded(text: &str, query: &str) -> Option<Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    // Folded characters with the byte range of the original they came from.
+    let chars: Vec<(char, usize, usize)> = text
+        .char_indices()
+        .flat_map(|(i, c)| c.to_lowercase().filter_map(fold_char).map(move |f| (f, i, i + c.len_utf8())))
+        .collect();
+    let query: Vec<char> = query.chars().collect();
+    let at = chars.windows(query.len()).position(|w| w.iter().map(|x| x.0).eq(query.iter().copied()))?;
+    Some(chars[at].1..chars[at + query.len() - 1].2)
+}
+
+fn fold_char(c: char) -> Option<char> {
+    Some(match c {
+        'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ' => {
+            'a'
+        }
+        'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' => 'e',
+        'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' => 'i',
+        'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ' | 'ở' | 'ỡ' | 'ợ' => {
+            'o'
+        }
+        'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' => 'u',
+        'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' => 'y',
+        'đ' => 'd',
+        // Combining marks from decomposed input.
+        '\u{300}'..='\u{36f}' => return None,
+        c => c,
+    })
+}
+
+/// Byte ranges of web links.
+pub fn links(s: &str) -> Vec<Range<usize>> {
+    let mut out = vec![];
+    let mut at = 0;
+    for word in s.split_inclusive(char::is_whitespace) {
+        let start = at;
+        at += word.len();
+        let found = ["https://", "http://", "www."].iter().filter_map(|p| word.find(p)).min();
+        let Some(offset) = found else { continue };
+        let link = word[offset..].trim_end().trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '"', '\'', '>']);
+        // A bare scheme is not a link.
+        if link.len() > 10 {
+            out.push(start + offset..start + offset + link.len());
+        }
+    }
+    out
+}
+
+pub fn href(link: &str) -> String {
+    if link.starts_with("www.") { format!("https://{link}") } else { link.to_owned() }
+}
+
+/// Local time of a timestamp. Asking the system for the offset is slow and neighbouring messages share it,
+/// so the last answer is kept per quarter hour, the finest step at which time zones change.
+fn local(ms: i64) -> DateTime<FixedOffset> {
+    const QUARTER: i64 = 15 * 60_000;
+    thread_local!(static LAST: Cell<Option<(i64, FixedOffset)>> = const { Cell::new(None) });
+    let utc = Utc.timestamp_millis_opt(ms).single().unwrap_or_else(Utc::now);
+    let slot = ms.div_euclid(QUARTER);
+    let offset = match LAST.get() {
+        Some((s, o)) if s == slot => o,
+        _ => {
+            let o = Local.offset_from_utc_datetime(&utc.naive_utc()).fix();
+            LAST.set(Some((slot, o)));
+            o
+        }
+    };
+    utc.with_timezone(&offset)
+}
+
+pub fn clock(ms: i64) -> String {
+    local(ms).format("%H:%M").to_string()
+}
+
+/// Local calendar day, comparable across messages.
+pub fn day_number(ms: i64) -> i32 {
+    local(ms).num_days_from_ce()
+}
+
+fn weekday(d: &DateTime<FixedOffset>) -> &'static str {
+    ["T2", "T3", "T4", "T5", "T6", "T7", "CN"][d.weekday().num_days_from_monday() as usize]
+}
+
+/// Label for the conversation list.
+pub fn short_time(ms: i64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let (d, now) = (local(ms), Local::now());
+    let days = (now.date_naive() - d.date_naive()).num_days();
+    match days {
+        ..=0 => d.format("%H:%M").to_string(),
+        1 => "Hôm qua".into(),
+        2..=6 => weekday(&d).into(),
+        _ if d.year() == now.year() => d.format("%d/%m").to_string(),
+        _ => d.format("%d/%m/%y").to_string(),
+    }
+}
+
+/// Separator between days in a chat.
+pub fn day_label(ms: i64) -> String {
+    let (d, now) = (local(ms), Local::now());
+    match (now.date_naive() - d.date_naive()).num_days() {
+        0 => "Hôm nay".into(),
+        1 => "Hôm qua".into(),
+        _ => format!("{} {}", weekday(&d), d.format("%d/%m/%Y")),
+    }
+}
+
+pub fn last_seen(ms: i64) -> String {
+    let mins = (Utc::now() - local(ms).to_utc()).num_minutes();
+    match mins {
+        _ if ms <= 0 => String::new(),
+        ..=1 => "Vừa mới truy cập".into(),
+        2..=59 => format!("Truy cập {mins} phút trước"),
+        60..=1439 => format!("Truy cập {} giờ trước", mins / 60),
+        _ => format!("Truy cập {} ngày trước", mins / 1440),
+    }
+}
+
+pub fn size(bytes: u64) -> String {
+    match bytes {
+        0..1024 => format!("{bytes} B"),
+        1024..1_048_576 => format!("{:.0} KB", bytes as f64 / 1024.),
+        _ => format!("{:.1} MB", bytes as f64 / 1_048_576.),
+    }
+}
+
+pub fn initials(name: &str) -> String {
+    let mut words = name.split_whitespace().filter_map(|w| w.chars().find(|c| c.is_alphanumeric()));
+    let first = words.next();
+    let last = words.next_back();
+    first.into_iter().chain(last).flat_map(char::to_uppercase).collect()
+}
+
+/// The `@name` the text ends with: where the `@` is and what follows it.
+pub fn mention_query(before_cursor: &str) -> Option<(usize, &str)> {
+    let at = before_cursor.rfind('@')?;
+    let query = &before_cursor[at + 1..];
+    let starts_word = before_cursor[..at].chars().next_back().is_none_or(char::is_whitespace);
+    let plausible = query.chars().count() <= 24 && !query.contains(['\n', '@']) && query.split(' ').count() <= 3;
+    (starts_word && plausible && !query.ends_with(' ')).then_some((at, query))
+}
+
+/// `@Name` mentions as (user, position, length) in UTF-16 units, which is what the server counts in.
+pub fn mentions(text: &str, people: &[(u64, String)]) -> Vec<(u64, usize, usize)> {
+    let mut out = vec![];
+    for (i, _) in text.match_indices('@') {
+        let rest = &text[i + 1..];
+        let hit =
+            people.iter().filter(|(_, n)| !n.is_empty() && rest.starts_with(n.as_str())).max_by_key(|(_, n)| n.len());
+        if let Some((id, name)) = hit {
+            out.push((*id, text[..i].encode_utf16().count(), name.encode_utf16().count() + 1));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folding() {
+        assert_eq!(fold("Đặng Thị HƯỜNG"), "dang thi huong");
+        assert_eq!(fold("Nguye\u{302}\u{303}n"), "nguyen");
+    }
+
+    #[test]
+    fn folded_search_points_into_the_original() {
+        let s = "Chị Đặng Hường";
+        assert_eq!(&s[find_folded(s, "dang").unwrap()], "Đặng");
+        assert_eq!(&s[find_folded(s, "huo").unwrap()], "Hườ");
+        assert_eq!(find_folded(s, "zz"), None);
+        assert_eq!(find_folded(s, ""), None);
+        assert_eq!(find_folded("a", "abc"), None);
+    }
+
+    #[test]
+    fn link_ranges() {
+        let s = "xem https://a.vn/x?y=1, hoặc (www.example.com). http:// thôi";
+        let got: Vec<_> = links(s).into_iter().map(|r| &s[r]).collect();
+        assert_eq!(got, ["https://a.vn/x?y=1", "www.example.com"]);
+        assert_eq!(href("www.example.com"), "https://www.example.com");
+        assert!(links("không có gì").is_empty());
+    }
+
+    #[test]
+    fn mention_being_typed() {
+        assert_eq!(mention_query("chào @ng"), Some((6, "ng")));
+        assert_eq!(mention_query("@"), Some((0, "")));
+        assert_eq!(mention_query("@an bì"), Some((0, "an bì")));
+        assert_eq!(mention_query("a@b"), None);
+        assert_eq!(mention_query("@an "), None);
+        assert_eq!(mention_query("@an\nx"), None);
+        assert_eq!(mention_query("không có"), None);
+    }
+
+    #[test]
+    fn mention_offsets_are_utf16() {
+        let people = [(1, "An".to_string()), (2, "An Bình".to_string())];
+        assert_eq!(mentions("😀 @An Bình ơi @An", &people), [(2, 3, 8), (1, 15, 3)]);
+        assert!(mentions("a@b", &people).is_empty());
+    }
+
+    #[test]
+    fn cached_local_time_matches_the_system() {
+        // Crosses quarter hours, days, years and, where they exist, daylight saving changes.
+        for i in 0..3000i64 {
+            let ms = 1_600_000_000_000 + i * 97 * 60_000 * 13;
+            let real = Local.timestamp_millis_opt(ms).unwrap();
+            assert_eq!(local(ms).naive_local(), real.naive_local());
+            assert_eq!(clock(ms), real.format("%H:%M").to_string());
+        }
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(initials("nguyễn văn an"), "NA");
+        assert_eq!(initials("Bình"), "B");
+        assert_eq!(initials("  "), "");
+        assert_eq!(size(2048), "2 KB");
+        assert_eq!(short_time(0), "");
+        assert_eq!(last_seen(0), "");
+    }
+}

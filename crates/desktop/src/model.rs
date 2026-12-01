@@ -1,0 +1,431 @@
+//! Window-independent state. It outlives the window so the app can sit in the tray with almost nothing loaded.
+
+use crate::{images, text};
+use gpui::{Context, EventEmitter, RenderImage, SharedString, SystemNotification};
+use std::{collections::HashMap, path::PathBuf, rc::Rc, sync::Arc};
+use zalo_core::{
+    Cmd, Contact, Conv, Engine, Event, Kind, Message, Status, Sticker, Thread,
+    engine::{Net, SyncState},
+};
+
+pub enum Login {
+    /// Waiting for a code; `error` is why the last attempt ended.
+    Out {
+        error: Option<String>,
+    },
+    Loading,
+    Qr(Arc<RenderImage>),
+    Scanned(String),
+    In,
+}
+
+pub struct Row {
+    pub conv: Conv,
+    pub title: SharedString,
+    pub preview: SharedString,
+    pub key: String,
+}
+
+pub struct Person {
+    pub thread: Thread,
+    pub name: SharedString,
+    pub avatar: String,
+    pub extra: i64,
+    pub key: String,
+}
+
+pub struct Hit {
+    pub thread: Thread,
+    pub id: u64,
+    pub title: SharedString,
+    pub preview: SharedString,
+    pub ts: i64,
+}
+
+/// What the open chat needs to hear about.
+pub enum ChatEvent {
+    Page { msgs: Vec<Message>, older: bool, end: bool },
+    Around { msgs: Vec<Message>, focus: u64, more: bool },
+    Message { msg: Message, live: bool },
+    Updated(Message),
+    Sent { cli: u64, id: u64 },
+    Discarded(u64),
+    Receipt { id: u64, status: Status },
+    Typing(String),
+    Members(Vec<Contact>),
+    Stickers(Vec<Sticker>),
+}
+
+pub enum Changed {
+    /// Login state, connection, notices.
+    App,
+    Lists,
+    Select(Thread),
+    /// Keyboard commands, handled by the window.
+    Dismiss,
+    FocusSearch,
+    Chat(Thread, Rc<std::cell::RefCell<Option<ChatEvent>>>),
+}
+
+pub struct Model {
+    pub engine: Rc<Engine>,
+    pub me: Option<Contact>,
+    pub login: Login,
+    pub net: Net,
+    pub rows: Vec<Row>,
+    pub friends: Vec<Person>,
+    pub groups: Vec<Person>,
+    pub hits: Vec<Hit>,
+    pub open: Option<Thread>,
+    pub stickers: HashMap<u64, Option<String>>,
+    pub notice: Option<SharedString>,
+    pub sync: Option<SyncState>,
+    pub window_active: bool,
+    /// Unsent text per conversation.
+    pub drafts: HashMap<Thread, SharedString>,
+    /// Conversation to show once the lists are in.
+    first: Option<Thread>,
+    notice_id: usize,
+    lists_changed: bool,
+}
+
+impl EventEmitter<Changed> for Model {}
+
+fn sort_key(c: &Conv) -> (bool, i64) {
+    (!c.pinned, -c.last_ts)
+}
+
+fn row(conv: Conv) -> Row {
+    let title = if conv.name.is_empty() { format!("Người dùng {}", conv.thread.id) } else { conv.name.clone() };
+    Row { key: text::fold(&title), title: title.into(), preview: conv.preview.clone().into(), conv }
+}
+
+fn people(kind: Kind, list: Vec<Contact>) -> Vec<Person> {
+    let mut out: Vec<_> = list
+        .into_iter()
+        .map(|c| Person {
+            thread: Thread { kind, id: c.id },
+            key: text::fold(&c.name),
+            name: c.name.into(),
+            avatar: c.avatar,
+            extra: c.extra,
+        })
+        .collect();
+    out.sort_by(|a, b| a.key.cmp(&b.key));
+    out
+}
+
+impl Model {
+    pub fn new(engine: Rc<Engine>, first: Option<Thread>) -> Self {
+        Self {
+            engine,
+            me: None,
+            login: Login::Out { error: None },
+            net: Net::Connecting,
+            rows: vec![],
+            friends: vec![],
+            groups: vec![],
+            hits: vec![],
+            open: None,
+            stickers: HashMap::new(),
+            notice: None,
+            sync: None,
+            window_active: false,
+            drafts: HashMap::new(),
+            first,
+            notice_id: 0,
+            lists_changed: false,
+        }
+    }
+
+    pub fn send(&self, cmd: Cmd) {
+        self.engine.send(cmd);
+    }
+
+    pub fn start_sync(&mut self, cx: &mut Context<Self>) {
+        self.sync = Some(SyncState::Working("Đang chuẩn bị đồng bộ…".into()));
+        self.send(Cmd::Sync);
+        cx.emit(Changed::App);
+    }
+
+    /// A short line on the running sync, and how far along it is.
+    pub fn sync_progress(&self) -> Option<(String, Option<f32>)> {
+        match self.sync.as_ref()? {
+            SyncState::Working(text) => Some((text.clone(), None)),
+            SyncState::Progress { done, total, messages } => Some((
+                format!("Đang đồng bộ {done}/{total} cuộc trò chuyện, {messages} tin nhắn"),
+                Some(*done as f32 / (*total).max(1) as f32),
+            )),
+            SyncState::Never | SyncState::Done { .. } | SyncState::Failed(_) => None,
+        }
+    }
+
+    pub fn start_qr(&mut self, cx: &mut Context<Self>) {
+        self.login = Login::Loading;
+        self.send(Cmd::StartQr);
+        cx.emit(Changed::App);
+    }
+
+    pub fn row(&self, t: Thread) -> Option<&Row> {
+        self.rows.iter().find(|r| r.conv.thread == t)
+    }
+
+    pub fn person(&self, t: Thread) -> Option<&Person> {
+        let list = if t.kind == Kind::User { &self.friends } else { &self.groups };
+        list.iter().find(|p| p.thread == t)
+    }
+
+    /// (title, avatar) for any thread we know of.
+    pub fn describe(&self, t: Thread) -> (SharedString, String) {
+        if let Some(r) = self.row(t) {
+            return (r.title.clone(), r.conv.avatar.clone());
+        }
+        match self.person(t) {
+            Some(p) => (p.name.clone(), p.avatar.clone()),
+            None => (format!("Người dùng {}", t.id).into(), String::new()),
+        }
+    }
+
+    pub fn select(&mut self, t: Thread, cx: &mut Context<Self>) {
+        self.open = Some(t);
+        self.send(Cmd::Open(t));
+        if self.row(t).is_some_and(|r| r.conv.unread > 0) {
+            self.send(Cmd::Seen(t));
+        }
+        cx.emit(Changed::Select(t));
+        cx.emit(Changed::Lists);
+    }
+
+    /// Opens a conversation at one message.
+    pub fn select_at(&mut self, t: Thread, id: u64, cx: &mut Context<Self>) {
+        self.select(t, cx);
+        self.send(Cmd::Jump(t, id));
+    }
+
+    /// The url of a sticker, asking the engine once when unknown.
+    pub fn sticker(&mut self, id: u64) -> Option<String> {
+        if let Some(known) = self.stickers.get(&id) {
+            return known.clone();
+        }
+        self.stickers.insert(id, None);
+        self.send(Cmd::StickerUrl(id));
+        None
+    }
+
+    pub fn notify_user(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.notice = Some(text.into());
+        self.notice_id += 1;
+        let id = self.notice_id;
+        cx.emit(Changed::App);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(5)).await;
+            this.update(cx, |this, cx| {
+                if this.notice_id == id {
+                    this.notice = None;
+                    cx.emit(Changed::App);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn chat(&self, t: Thread, e: ChatEvent, cx: &mut Context<Self>) {
+        if self.open == Some(t) {
+            cx.emit(Changed::Chat(t, Rc::new(Some(e).into())));
+        }
+    }
+
+    fn upsert(&mut self, c: Conv) {
+        self.rows.retain(|r| r.conv.thread != c.thread);
+        let at = self.rows.partition_point(|r| sort_key(&r.conv) <= sort_key(&c));
+        self.rows.insert(at, row(c));
+    }
+
+    fn incoming(&mut self, t: Thread, msg: &Message, cx: &mut Context<Self>) {
+        if self.me.as_ref().is_some_and(|m| m.id == msg.from) {
+            return;
+        }
+        if self.window_active && self.open == Some(t) {
+            return self.send(Cmd::Seen(t));
+        }
+        if self.row(t).is_some_and(|r| r.conv.muted) {
+            return;
+        }
+        let (title, _) = self.describe(t);
+        cx.show_system_notification(SystemNotification {
+            // The tag round-trips the thread when the notification is clicked.
+            tag: tag(t).into(),
+            title,
+            body: notification_text(t, msg).into(),
+            actions: vec![],
+        });
+    }
+
+    /// Applies a burst of events with a single refresh of the lists.
+    pub fn apply_all(&mut self, events: impl IntoIterator<Item = Event>, cx: &mut Context<Self>) {
+        events.into_iter().for_each(|e| self.apply(e, cx));
+        if std::mem::take(&mut self.lists_changed) {
+            cx.emit(Changed::Lists);
+        }
+    }
+
+    fn apply(&mut self, e: Event, cx: &mut Context<Self>) {
+        match e {
+            Event::Sync(state) => {
+                self.sync = Some(state);
+                cx.emit(Changed::App);
+            }
+            Event::NeedLogin(error) => {
+                self.sync = None;
+                // First time here: fetch a code right away. After a failure, wait for the user.
+                self.login = if error.is_none() { Login::Loading } else { Login::Out { error } };
+                if matches!(self.login, Login::Loading) {
+                    self.send(Cmd::StartQr);
+                }
+                self.me = None;
+                self.open = None;
+                self.drafts.clear();
+                self.hits.clear();
+                self.friends.clear();
+                self.groups.clear();
+                cx.emit(Changed::App);
+            }
+            Event::Qr(png) => {
+                if let Some(img) = images::from_bytes(&png, 512) {
+                    self.login = Login::Qr(img);
+                    cx.emit(Changed::App);
+                }
+            }
+            Event::QrScanned(name) => {
+                self.login = Login::Scanned(name);
+                cx.emit(Changed::App);
+            }
+            Event::Me(me) => {
+                self.me = Some(me);
+                self.login = Login::In;
+                cx.emit(Changed::App);
+            }
+            Event::Net(net) => {
+                if self.net != net {
+                    self.net = net;
+                    cx.emit(Changed::App);
+                }
+            }
+            Event::Convs(list) => {
+                self.rows = list.into_iter().map(row).collect();
+                if let Some(t) = self.first.take_if(|_| !self.rows.is_empty()) {
+                    self.select(t, cx);
+                }
+                self.lists_changed = true;
+            }
+            Event::Conv(c) => {
+                self.upsert(c);
+                self.lists_changed = true;
+            }
+            Event::Contacts { friends, groups } => {
+                self.friends = people(Kind::User, friends);
+                self.groups = people(Kind::Group, groups);
+                self.lists_changed = true;
+            }
+            Event::Search { hits, .. } => {
+                let list = hits.into_iter().map(|(t, m)| {
+                    let preview = if t.kind == Kind::Group && !m.from_name.is_empty() {
+                        format!("{}: {}", m.from_name, m.body.preview())
+                    } else {
+                        m.body.preview()
+                    };
+                    Hit { thread: t, id: m.id, title: self.describe(t).0, preview: preview.into(), ts: m.ts }
+                });
+                self.hits = list.collect();
+                self.lists_changed = true;
+            }
+            Event::StickerUrl(id, url) => {
+                self.stickers.insert(id, Some(url));
+                cx.emit(Changed::App);
+            }
+            Event::Notice(text) => self.notify_user(text, cx),
+            Event::Downloaded { path, open } => {
+                if open {
+                    cx.open_with_system(&path);
+                } else {
+                    cx.reveal_path(&path);
+                }
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                self.notify_user(format!("Đã tải {name}"), cx);
+            }
+            Event::Message { thread, msg, live } => {
+                if live {
+                    self.incoming(thread, &msg, cx);
+                }
+                self.chat(thread, ChatEvent::Message { msg, live }, cx);
+            }
+            Event::Page { thread, msgs, older, end } => self.chat(thread, ChatEvent::Page { msgs, older, end }, cx),
+            Event::Around { thread, msgs, focus, more } => {
+                self.chat(thread, ChatEvent::Around { msgs, focus, more }, cx)
+            }
+            Event::Updated { thread, msg } => self.chat(thread, ChatEvent::Updated(msg), cx),
+            Event::Sent { thread, cli, id } => self.chat(thread, ChatEvent::Sent { cli, id }, cx),
+            Event::Discarded { thread, cli } => self.chat(thread, ChatEvent::Discarded(cli), cx),
+            Event::Receipt { thread, id, status } => self.chat(thread, ChatEvent::Receipt { id, status }, cx),
+            Event::Typing { thread, name } => self.chat(thread, ChatEvent::Typing(name), cx),
+            Event::Members { group, list } => {
+                self.chat(Thread { kind: Kind::Group, id: group }, ChatEvent::Members(list), cx)
+            }
+            Event::Stickers(list) => {
+                if let Some(t) = self.open {
+                    self.chat(t, ChatEvent::Stickers(list), cx);
+                }
+            }
+        }
+    }
+}
+
+pub fn notification_text(t: Thread, msg: &Message) -> String {
+    let body = msg.body.preview();
+    if t.kind == Kind::Group { format!("{}: {body}", msg.from_name) } else { body }
+}
+
+pub fn tag(t: Thread) -> String {
+    format!("{}:{}", t.kind as u8, t.id)
+}
+
+/// Parses a notification tag back into its thread.
+pub fn thread_of_tag(tag: &str) -> Option<Thread> {
+    let (kind, id) = tag.split_once(':')?;
+    Some(Thread { kind: kind.parse::<u8>().ok()?.into(), id: id.parse().ok()? })
+}
+
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("HOME"));
+    base.map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("zalo-gpui")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_roundtrip() {
+        let t = Thread { kind: Kind::Group, id: 77 };
+        assert_eq!(thread_of_tag(&tag(t)), Some(t));
+        assert_eq!(thread_of_tag("nope"), None);
+    }
+
+    #[test]
+    fn pinned_first_then_newest() {
+        let c = |id, pinned, last_ts| Conv {
+            thread: Thread { kind: Kind::User, id },
+            name: String::new(),
+            avatar: String::new(),
+            preview: String::new(),
+            last_ts,
+            unread: 0,
+            pinned,
+            muted: false,
+        };
+        let mut v = [c(1, false, 9), c(2, true, 1), c(3, false, 10)];
+        v.sort_by_key(sort_key);
+        assert_eq!(v.map(|c| c.thread.id), [2, 3, 1]);
+    }
+}

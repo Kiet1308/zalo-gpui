@@ -1,0 +1,132 @@
+//! Preferences of this machine, kept in a small file next to the data.
+
+use crate::{model::data_dir, theme};
+use gpui::{App, Bounds, Global, Pixels, Window, WindowAppearance, WindowBounds, point, px, size};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug, Default)]
+pub enum ThemeChoice {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug, Default)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: ThemeChoice,
+    /// Left, top, width, height.
+    pub bounds: Option<[f32; 4]>,
+    pub maximized: bool,
+}
+
+impl Global for Settings {}
+
+impl Settings {
+    /// Missing or damaged preferences fall back to the defaults.
+    pub fn load() -> Self {
+        let text = std::fs::read(data_dir().join("settings.json")).unwrap_or_default();
+        serde_json::from_slice(&text).unwrap_or_default()
+    }
+
+    fn save(&self) {
+        if let Ok(text) = serde_json::to_vec(self) {
+            // Losing a preference is not worth interrupting anyone.
+            let _ = std::fs::write(data_dir().join("settings.json"), text);
+        }
+    }
+
+    pub fn appearance(&self, system: WindowAppearance) -> WindowAppearance {
+        match self.theme {
+            ThemeChoice::System => system,
+            ThemeChoice::Light => WindowAppearance::Light,
+            ThemeChoice::Dark => WindowAppearance::Dark,
+        }
+    }
+}
+
+pub fn set_theme(choice: ThemeChoice, window: &Window, cx: &mut App) {
+    let s = cx.global_mut::<Settings>();
+    s.theme = choice;
+    s.save();
+    apply_theme(window, cx);
+}
+
+pub fn apply_theme(window: &Window, cx: &mut App) {
+    let appearance = cx.global::<Settings>().appearance(window.appearance());
+    theme::apply(appearance, cx);
+    #[cfg(windows)]
+    dark_title_bar(window, matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark));
+}
+
+/// The system draws the title bar, so it has to be told when the theme is not the system's own.
+#[cfg(windows)]
+fn dark_title_bar(window: &Window, dark: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute},
+        UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, WM_NCACTIVATE},
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else { return };
+    let (hwnd, on) = (h.hwnd.get() as _, dark as i32);
+    // SAFETY: the window is alive for the duration of the calls and the attribute is a 4 byte BOOL.
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, (&raw const on).cast(), 4);
+        // Windows 10 repaints the frame only when its active state flips.
+        let active = (GetForegroundWindow() == hwnd) as usize;
+        PostMessageW(hwnd, WM_NCACTIVATE, 1 - active, 0);
+        PostMessageW(hwnd, WM_NCACTIVATE, active, 0);
+    }
+}
+
+pub fn remember_window(window: &Window, cx: &mut App) {
+    let (b, maximized) = match window.window_bounds() {
+        WindowBounds::Windowed(b) => (b, false),
+        WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+    };
+    let f = |p: Pixels| p.as_f32();
+    let s = cx.global_mut::<Settings>();
+    s.bounds = Some([f(b.origin.x), f(b.origin.y), f(b.size.width), f(b.size.height)]);
+    s.maximized = maximized;
+    s.save();
+}
+
+/// Where the window was last time, unless that screen is gone.
+pub fn window_bounds(cx: &App) -> WindowBounds {
+    let s = cx.global::<Settings>();
+    let saved = s.bounds.map(|[x, y, w, h]| Bounds::new(point(px(x), px(y)), size(px(w), px(h))));
+    let visible = saved.filter(|b| cx.displays().iter().any(|d| on_screen(b, &d.bounds())));
+    let b = visible.unwrap_or_else(|| Bounds::centered(None, size(px(1120.), px(740.)), cx));
+    if s.maximized { WindowBounds::Maximized(b) } else { WindowBounds::Windowed(b) }
+}
+
+/// Enough of the title bar has to be reachable to drag the window back.
+fn on_screen(window: &Bounds<Pixels>, screen: &Bounds<Pixels>) -> bool {
+    let seen = window.intersect(screen);
+    seen.size.width > px(120.) && seen.size.height > px(80.) && window.origin.y >= screen.origin.y - px(8.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lost_screens_are_detected() {
+        let b = |x, y, w, h| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let screen = b(0., 0., 1920., 1080.);
+        assert!(on_screen(&b(100., 100., 800., 600.), &screen));
+        assert!(!on_screen(&b(3000., 100., 800., 600.), &screen));
+        assert!(!on_screen(&b(1900., 100., 800., 600.), &screen));
+        assert!(!on_screen(&b(100., -500., 800., 600.), &screen));
+    }
+
+    #[test]
+    fn unknown_or_broken_files_keep_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"theme":"Dark","later":1}"#).unwrap();
+        assert_eq!(s, Settings { theme: ThemeChoice::Dark, ..Default::default() });
+        assert_eq!(s.appearance(WindowAppearance::Light), WindowAppearance::Dark);
+        assert_eq!(Settings::default().appearance(WindowAppearance::Light), WindowAppearance::Light);
+    }
+}

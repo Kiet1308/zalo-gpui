@@ -1,0 +1,402 @@
+//! Root view: sign-in screen, or the sidebar next to the open chat.
+
+use crate::{
+    chat::Chat,
+    model::{Changed, Login, Model},
+    settings,
+    sidebar::Sidebar,
+    theme::{Colors, appear, colors, icon},
+};
+use gpui::{
+    AnyElement, Context, Entity, FontWeight, ObjectFit, SharedString, StyleRefinement, Subscription, Window,
+    WindowControlArea, div, img, prelude::*, px, relative,
+};
+use gpui_base::TextSelectionLayer;
+use zalo_core::{
+    Cmd,
+    engine::{Net, SyncState},
+};
+
+pub struct Shell {
+    pub model: Entity<Model>,
+    pub sidebar: Entity<Sidebar>,
+    pub chat: Option<Entity<Chat>>,
+    /// Waiting for its first page; the previous chat stays on screen so switching does not flash.
+    next: Option<(Entity<Chat>, Subscription)>,
+    _subs: [Subscription; 3],
+}
+
+impl Shell {
+    pub fn new(model: Entity<Model>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let sidebar = cx.new(|cx| Sidebar::new(model.clone(), window, cx));
+        let subs = [
+            cx.subscribe_in(&model, window, |this, model, e, window, cx| match e {
+                Changed::Select(t) => {
+                    let chat = cx.new(|cx| Chat::new(model.clone(), *t, window, cx));
+                    let ready = cx.observe(&chat, |this, chat, cx| {
+                        if chat.read(cx).timeline.read(cx).loaded {
+                            this.chat = Some(chat);
+                            this.next = None;
+                            cx.notify();
+                        }
+                    });
+                    this.next = Some((chat, ready));
+                }
+                Changed::App => {
+                    if model.read(cx).open.is_none() {
+                        this.chat = None;
+                        this.next = None;
+                    }
+                    let unread: u32 = model.read(cx).rows.iter().filter(|r| !r.conv.muted).map(|r| r.conv.unread).sum();
+                    title(unread, window);
+                    cx.notify();
+                }
+                Changed::Lists => {
+                    let unread: u32 = model.read(cx).rows.iter().filter(|r| !r.conv.muted).map(|r| r.conv.unread).sum();
+                    title(unread, window);
+                }
+                Changed::Dismiss => {
+                    let chat = this.chat.clone();
+                    if !chat.is_some_and(|chat| chat.update(cx, |chat, cx| chat.dismiss(cx))) {
+                        this.sidebar.update(cx, |s, cx| s.dismiss(window, cx));
+                    }
+                }
+                Changed::FocusSearch => {
+                    let search = this.sidebar.read(cx).search.clone();
+                    search.update(cx, |s, cx| s.focus(window, cx));
+                }
+                Changed::Chat(..) => {}
+            }),
+            cx.observe_window_activation(window, |this, window, cx| {
+                let active = window.is_window_active();
+                this.model.update(cx, |m, _| {
+                    m.window_active = active;
+                    if let Some(t) = m.open.filter(|t| active && m.row(*t).is_some_and(|r| r.conv.unread > 0)) {
+                        m.send(Cmd::Seen(t));
+                    }
+                });
+            }),
+            cx.observe_window_appearance(window, |_, window, cx| settings::apply_theme(window, cx)),
+        ];
+        settings::apply_theme(window, cx);
+        let active = window.is_window_active();
+        model.update(cx, |m, _| m.window_active = active);
+        Self { model, sidebar, chat: None, next: None, _subs: subs }
+    }
+
+    fn sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let m = self.model.read(cx);
+        let (picture, line, error) = match &m.login {
+            Login::Out { error } => {
+                (None, "Quét mã QR bằng Zalo trên điện thoại để đăng nhập".to_owned(), error.clone())
+            }
+            Login::Loading => (None, "Đang lấy mã QR…".to_owned(), None),
+            Login::Qr(img) => (Some(img.clone()), "Mở Zalo trên điện thoại, chọn quét mã QR".to_owned(), None),
+            Login::Scanned(name) => (None, format!("Xin chào {name}, hãy xác nhận trên điện thoại"), None),
+            Login::In => (None, String::new(), None),
+        };
+        let waiting = !matches!(m.login, Login::Out { .. });
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(c.bg)
+            .child(
+                div()
+                    .w(px(380.))
+                    .p_8()
+                    .rounded_xl()
+                    .bg(c.panel)
+                    .border_1()
+                    .border_color(c.border)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .size(px(56.))
+                            .rounded(px(16.))
+                            .bg(c.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon("chat", 32., c.on_accent)),
+                    )
+                    .child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).child("Đăng nhập Zalo"))
+                    .when_some(picture, |d, p| {
+                        d.child(
+                            div()
+                                .p_2()
+                                .bg(gpui::white())
+                                .rounded_lg()
+                                .child(img(p).size(px(240.)).object_fit(ObjectFit::Contain)),
+                        )
+                    })
+                    .child(div().text_size(px(14.)).text_center().child(line))
+                    .when_some(error, |d, e| {
+                        d.child(div().text_size(px(13.)).text_color(c.danger).text_center().child(e))
+                    })
+                    .child(
+                        div()
+                            .id("qr")
+                            .w_full()
+                            .py_2()
+                            .rounded_lg()
+                            .flex()
+                            .justify_center()
+                            .cursor_pointer()
+                            .when(!waiting, |d| d.bg(c.accent).text_color(c.on_accent))
+                            .when(waiting, |d| d.bg(c.hover).text_color(c.text))
+                            .on_click(cx.listener(|this, _, _, cx| this.model.update(cx, |m, cx| m.start_qr(cx))))
+                            .child(if waiting { "Tạo mã mới" } else { "Lấy mã QR" }),
+                    )
+                    .child(
+                        div().text_size(px(11.5)).text_color(c.muted).text_center().child(
+                            "Ứng dụng không chính thức. Đăng nhập ở đây sẽ ngắt phiên Zalo Web đang mở, và Zalo có thể khoá tài khoản dùng ứng dụng bên thứ ba.",
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Our own title bar; the system still handles dragging, snapping and the three buttons.
+    fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let unread: u32 = self.model.read(cx).rows.iter().filter(|r| !r.conv.muted).map(|r| r.conv.unread).sum();
+        let text: SharedString =
+            if unread > 0 { format!("Zalo GPUI  ·  {unread} tin chưa đọc").into() } else { "Zalo GPUI".into() };
+        let control = |id: &'static str, name: &'static str, area, danger: bool| {
+            div()
+                .id(id)
+                .occlude()
+                .w(px(46.))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .window_control_area(area)
+                .hover(|s| s.bg(if danger { c.danger } else { c.rail_text.opacity(0.16) }))
+                .child(icon(name, 16., c.rail_text))
+        };
+        let max = if window.is_maximized() { "win-restore" } else { "win-max" };
+        div()
+            .h(px(34.))
+            .w_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(c.rail)
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .pl_4()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.))
+                    .text_color(c.rail_text)
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(icon("chat", 15., c.rail_text))
+                    .child(text),
+            )
+            .child(control("min", "win-min", WindowControlArea::Min, false))
+            .child(control("max", max, WindowControlArea::Max, false))
+            .child(control("close", "close", WindowControlArea::Close, true))
+            .into_any_element()
+    }
+
+    /// Shown while no chat is open: what to do next.
+    fn welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let m = self.model.read(cx);
+        let empty = m.rows.is_empty() || m.sync == Some(SyncState::Never);
+        let busy = m.sync_progress();
+        let (title, text, action) = match (&m.sync, &busy) {
+            (_, Some((text, _))) => ("Đang đồng bộ", text.clone(), None),
+            (Some(SyncState::Failed(e)), _) => ("Chưa đồng bộ được", e.clone(), Some("Thử lại")),
+            (Some(SyncState::Done { conversations, messages }), _) => {
+                ("Đồng bộ xong", format!("{conversations} cuộc trò chuyện, {messages} tin nhắn mới"), None)
+            }
+            _ if empty => (
+                "Lấy tin nhắn về máy này",
+                "Zalo giữ tin nhắn trên điện thoại. Bấm đồng bộ rồi đồng ý trên điện thoại để tải 14 ngày gần nhất."
+                    .into(),
+                Some("Đồng bộ từ điện thoại"),
+            ),
+            _ => ("Chọn một cuộc trò chuyện", "Nhấn Ctrl+K để tìm nhanh".into(), None),
+        };
+        let part = busy.and_then(|b| b.1);
+        // The warm-up text sits under an opaque cover.
+        div()
+            .size_full()
+            .relative()
+            .child(warm_up(&c))
+            .child(
+                div().absolute().inset_0().bg(c.bg).flex().items_center().justify_center().child(
+                    div()
+                        .w(px(360.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .size(px(72.))
+                                .rounded_full()
+                                .bg(c.accent.opacity(0.14))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(
+                                    if action.is_some() || part.is_some() { "sync" } else { "chat" },
+                                    34.,
+                                    c.accent,
+                                )),
+                        )
+                        .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_size(px(13.)).text_color(c.muted).text_center().child(text))
+                        .when_some(part, |d, p| {
+                            let bar = div().w_full().h(px(5.)).rounded_full().bg(c.border).overflow_hidden();
+                            d.child(bar.child(div().h_full().w(relative(p)).rounded_full().bg(c.accent)))
+                        })
+                        .when_some(action, |d, label| {
+                            d.child(
+                                div()
+                                    .id("sync-now")
+                                    .px_5()
+                                    .py_2()
+                                    .rounded_full()
+                                    .bg(c.accent)
+                                    .text_color(c.on_accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.model.update(cx, |m, cx| m.start_sync(cx))),
+                                    )
+                                    .child(label),
+                            )
+                        }),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let c = colors(cx);
+        let (text, action) = match self.model.read(cx).net {
+            Net::Online => return None,
+            Net::Offline => ("Chế độ ngoại tuyến: chỉ xem dữ liệu trên máy", false),
+            Net::Connecting => ("Đang kết nối…", false),
+            Net::Replaced => ("Tài khoản đang mở ở một phiên Zalo Web khác.", true),
+        };
+        Some(
+            div()
+                .flex_none()
+                .px_4()
+                .py_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .bg(c.accent.opacity(0.14))
+                .text_size(px(12.))
+                .child(text)
+                .when(action, |d| {
+                    d.child(
+                        div()
+                            .id("reconnect")
+                            .text_color(c.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| this.model.read(cx).send(Cmd::Reconnect)))
+                            .child("Dùng ở đây"),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+}
+
+/// Practically invisible text and icons that a chat needs, so the first one opens without a hitch.
+fn warm_up(c: &Colors) -> AnyElement {
+    let icons = [("sticker", 20.), ("smile", 20.), ("clip", 20.), ("send", 20.), ("people", 20.), ("file", 20.)];
+    let marks = [("check", 12.), ("checks", 13.), ("clock", 12.), ("down", 18.), ("arrow", 18.)];
+    let line = "Chào 😀😂👍❤️😮😭😡 12:34";
+    div()
+        .absolute()
+        .opacity(0.004)
+        .child(div().text_size(px(14.)).child(line))
+        .child(div().text_size(px(12.)).child(line))
+        .child(div().text_size(px(10.5)).child("0123456789:"))
+        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Chào"))
+        .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child("Chào"))
+        .child(div().text_size(px(13.)).italic().child("Chào"))
+        .children(icons.into_iter().chain(marks).map(|(name, size)| icon(name, size, c.muted)))
+        .into_any_element()
+}
+
+fn title(unread: u32, window: &mut Window) {
+    let t = if unread > 0 { format!("({unread}) Zalo GPUI") } else { "Zalo GPUI".into() };
+    window.set_window_title(&t);
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let bar = self.title_bar(window, cx);
+        let m = self.model.read(cx);
+        let signed_in = matches!(m.login, Login::In);
+        let notice = m.notice.clone();
+        let base = div()
+            .size_full()
+            .relative()
+            .flex()
+            .flex_col()
+            .bg(c.bg)
+            .text_color(c.text)
+            .text_size(px(14.))
+            .child(TextSelectionLayer)
+            .child(bar);
+        let base = if signed_in {
+            // The sidebar and the timeline are cached, so typing repaints neither. The chat around the timeline
+            // must not be: a cached view that redraws forces every cached view inside it to redraw as well.
+            let side = self.sidebar.clone().cached(StyleRefinement::default().size_full());
+            let body = match &self.chat {
+                Some(chat) => chat.clone().into_any_element(),
+                None => self.welcome(cx),
+            };
+            base.children(self.banner(cx)).child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w(relative(1.))
+                    .flex()
+                    .child(div().w(px(364.)).h_full().flex_none().child(side))
+                    .child(div().flex_1().min_w_0().h_full().child(body)),
+            )
+        } else {
+            base.child(self.sign_in(cx))
+        };
+        base.when_some(notice, |d, text| {
+            d.child(
+                div().absolute().top(px(112.)).left_0().w_full().flex().justify_center().child(appear(
+                    ("notice", text.len()),
+                    div()
+                        .max_w(px(520.))
+                        .px_4()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(c.text)
+                        .text_color(c.panel)
+                        .text_size(px(13.))
+                        .shadow_lg()
+                        .child(text),
+                )),
+            )
+        })
+    }
+}

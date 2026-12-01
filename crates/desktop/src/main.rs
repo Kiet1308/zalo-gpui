@@ -1,0 +1,195 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+#[cfg(all(windows, feature = "bench"))]
+mod bench;
+mod chat;
+mod glide;
+mod images;
+#[cfg(windows)]
+mod logo;
+mod model;
+mod settings;
+mod shell;
+mod sidebar;
+mod text;
+mod theme;
+mod timeline;
+#[cfg(windows)]
+mod tray;
+
+use gpui::{App, Entity, KeyBinding, QuitMode, TitlebarOptions, WindowOptions, actions, prelude::*, px, size};
+use model::{Changed, Login, Model};
+use settings::Settings;
+use std::{path::PathBuf, rc::Rc};
+use zalo_core::Engine;
+
+actions!(zalo, [Dismiss, FocusSearch]);
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // Shows a data folder without touching the network; used to measure and to read old history.
+    let offline = args.iter().skip_while(|a| *a != "--offline").nth(1).map(PathBuf::from);
+
+    #[cfg(windows)]
+    if offline.is_none() {
+        let wait = if has("--handoff") { 10 } else { 0 };
+        if !tray::claim(std::time::Duration::from_secs(wait)) {
+            return;
+        }
+    }
+    let engine = match Engine::start(offline.clone().unwrap_or_else(model::data_dir), offline.is_some()) {
+        Ok(e) => Rc::new(e),
+        Err(e) => return fatal(&format!("Không mở được dữ liệu: {e}")),
+    };
+
+    #[cfg(windows)]
+    if has("--tray") {
+        if let Some(thread) = tray::background(&engine) {
+            let mut args = vec!["--handoff".to_owned()];
+            if let Some(t) = thread {
+                args.extend(["--open".to_owned(), model::tag(t)]);
+            }
+            if !tray::relaunch(&args) {
+                fatal("Không mở lại được ứng dụng");
+            }
+        }
+        return;
+    }
+
+    #[cfg(windows)]
+    let first = tray::open_argument(&args);
+    #[cfg(not(windows))]
+    let first = None;
+
+    let app = gpui_platform::application().with_assets(theme::Icons).with_quit_mode(QuitMode::Explicit);
+    app.run(move |cx: &mut App| {
+        cx.set_app_identity("dev.zalo-gpui", "Zalo GPUI");
+        gpui_base::init(cx);
+        cx.set_global(Settings::load());
+        cx.bind_keys([
+            KeyBinding::new("escape", Dismiss, None),
+            KeyBinding::new("ctrl-k", FocusSearch, None),
+            KeyBinding::new("ctrl-f", FocusSearch, None),
+        ]);
+        theme::apply(cx.global::<Settings>().appearance(cx.window_appearance()), cx);
+        images::init(engine.clone(), cx);
+        let model = cx.new(|_| Model::new(engine.clone(), first));
+
+        // Application wide, so they work no matter what has the focus.
+        let m = model.clone();
+        cx.on_action(move |_: &Dismiss, cx| m.update(cx, |_, cx| cx.emit(Changed::Dismiss)));
+        let m = model.clone();
+        cx.on_action(move |_: &FocusSearch, cx| m.update(cx, |_, cx| cx.emit(Changed::FocusSearch)));
+
+        let events = engine.events.clone();
+        let weak = model.downgrade();
+        cx.spawn(async move |cx| {
+            while let Ok(e) = events.recv().await {
+                // Drain what is queued so a burst becomes one redraw.
+                let batch: Vec<_> = std::iter::once(e).chain(std::iter::from_fn(|| events.try_recv().ok())).collect();
+                let alive = weak.update(cx, |m, cx| m.apply_all(batch, cx));
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let m = model.clone();
+        cx.on_system_notification_response(move |r, cx| {
+            if let Some(t) = model::thread_of_tag(&r.tag) {
+                show(cx);
+                m.update(cx, |m, cx| m.select(t, cx));
+            }
+        });
+
+        let m = model.clone();
+        let stay = offline.is_none();
+        cx.on_window_closed(move |cx, _| {
+            // Signed out there is nothing to wait for, so closing ends the program.
+            let stay = stay && matches!(m.read(cx).login, Login::In);
+            #[cfg(windows)]
+            {
+                tray::remove_icon();
+                if stay {
+                    tray::relaunch(&["--tray".into(), "--handoff".into()]);
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = stay;
+            cx.quit();
+        })
+        .detach();
+
+        #[cfg(windows)]
+        {
+            let tray = tray::start();
+            cx.spawn(async move |cx| {
+                while let Ok(e) = tray.recv().await {
+                    cx.update(|cx| match e {
+                        tray::TrayEvent::Open | tray::TrayEvent::OpenLast => show(cx),
+                        tray::TrayEvent::Quit => {
+                            tray::remove_icon();
+                            cx.quit();
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
+
+        open_window(&model, cx);
+    });
+}
+
+/// Brings the window forward.
+fn show(cx: &mut App) {
+    if let Some(w) = cx.windows().first() {
+        w.update(cx, |_, window, _| window.activate_window()).ok();
+    }
+}
+
+fn open_window(model: &Entity<Model>, cx: &mut App) {
+    let options = WindowOptions {
+        window_bounds: Some(settings::window_bounds(cx)),
+        window_min_size: Some(size(px(720.), px(480.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Zalo GPUI".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let m = model.clone();
+    let opened = cx.open_window(options, |window, cx| {
+        window.on_window_should_close(cx, |window, cx| {
+            settings::remember_window(window, cx);
+            true
+        });
+        let shell = cx.new(|cx| shell::Shell::new(m, window, cx));
+        #[cfg(all(windows, feature = "bench"))]
+        if let Some(out) = std::env::args().skip_while(|a| a != "--bench").nth(1) {
+            bench::start(shell.clone(), out.into(), window);
+        }
+        shell
+    });
+    if let Err(e) = opened {
+        fatal(&format!("Không mở được cửa sổ: {e}"));
+        cx.quit();
+    }
+    model.update(cx, |_, cx| cx.emit(Changed::App));
+}
+
+#[cfg(windows)]
+fn fatal(text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+    let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    // SAFETY: both strings are NUL terminated and outlive the call.
+    unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), windows_sys::core::w!("Zalo GPUI"), MB_ICONERROR) };
+}
+
+#[cfg(not(windows))]
+fn fatal(text: &str) {
+    eprintln!("{text}");
+}

@@ -1,0 +1,898 @@
+//! The message list. Its own cached view, so typing in the composer never lays it out again.
+
+use crate::{
+    glide::Glide,
+    images,
+    model::{ChatEvent, Model},
+    sidebar::avatar,
+    text,
+    theme::{Colors, colors, icon},
+};
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FollowMode, FontWeight, HighlightStyle,
+    InteractiveText, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point,
+    ScrollEvent, SharedString, StyledText, Task, UnderlineStyle, Window, div, img, linear_color_stop, linear_gradient,
+    list, prelude::*, px, relative,
+};
+use gpui_base::{Scrollbar, SelectableText};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    time::{Duration, Instant},
+};
+use zalo_core::{Body, Cmd, Kind, Message, Status, Thread, reaction_emoji};
+
+/// Past this many loaded messages the oldest are dropped again while the user sits at the bottom.
+const KEEP: usize = 300;
+const PHOTO: f32 = 300.;
+
+/// What the surrounding chat has to show on top.
+pub enum Ask {
+    Menu { at: Point<Pixels>, id: u64, cli: u64 },
+    Reply { id: u64, cli: u64 },
+    Sync,
+    View(String),
+}
+
+/// A message with everything a frame needs already worked out.
+struct Item {
+    m: Message,
+    /// Photos sent right after `m`, shown with it as one grid.
+    album: Vec<Message>,
+    day: i32,
+    clock: SharedString,
+    name: SharedString,
+    text: SharedString,
+    links: Vec<Range<usize>>,
+    quote: Option<(SharedString, SharedString)>,
+    reacts: Option<SharedString>,
+}
+
+impl Item {
+    fn new(m: Message) -> Self {
+        let body = match &m.body {
+            Body::Text { text } => text.clone(),
+            Body::Photo { caption, .. } => caption.clone(),
+            Body::Link { title, url, .. } => if title.is_empty() { url } else { title }.clone(),
+            Body::Location { lat, lng, label } if label.is_empty() => format!("{lat:.5}, {lng:.5}"),
+            Body::Location { label, .. } => label.clone(),
+            Body::File { name, .. } => name.clone(),
+            other => other.preview(),
+        };
+        Self {
+            day: text::day_number(m.ts),
+            clock: text::clock(m.ts).into(),
+            name: m.from_name.clone().into(),
+            links: text::links(&body),
+            text: body.into(),
+            quote: m.quote.as_ref().map(|q| (q.name.clone().into(), q.text.clone().into())),
+            reacts: (!m.reacts.is_empty()).then(|| reacts(&m).into()),
+            album: vec![],
+            m,
+        }
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Message> {
+        std::iter::once(&self.m).chain(&self.album)
+    }
+
+    fn last_ts(&self) -> i64 {
+        self.album.last().map_or(self.m.ts, |m| m.ts)
+    }
+
+    /// Whether `m` belongs in this item's photo grid.
+    fn takes(&self, m: &Message) -> bool {
+        let plain =
+            |m: &Message| matches!(&m.body, Body::Photo { caption, .. } if caption.is_empty()) && m.quote.is_none();
+        plain(&self.m)
+            && plain(m)
+            && self.m.from == m.from
+            && self.album.len() < 8
+            && (0..20_000).contains(&(m.ts - self.last_ts()))
+            && self.reacts.is_none()
+            && m.reacts.is_empty()
+    }
+}
+
+fn build(msgs: Vec<Message>) -> Vec<Item> {
+    let mut out: Vec<Item> = Vec::with_capacity(msgs.len());
+    for m in msgs {
+        match out.last_mut() {
+            Some(last) if last.takes(&m) => last.album.push(m),
+            _ => out.push(Item::new(m)),
+        }
+    }
+    out
+}
+
+fn reacts(m: &Message) -> String {
+    let mut kinds: Vec<&'static str> = vec![];
+    for (_, code) in &m.reacts {
+        let e = reaction_emoji(code);
+        if !kinds.contains(&e) {
+            kinds.push(e);
+        }
+    }
+    format!("{} {}", kinds.concat(), m.reacts.len())
+}
+
+pub struct Timeline {
+    model: Entity<Model>,
+    thread: Thread,
+    items: Vec<Item>,
+    pub list: ListState,
+    pub loaded: bool,
+    loading: bool,
+    end: bool,
+    glide: Glide,
+    /// Showing an older stretch: newer messages exist that are not loaded.
+    detached: bool,
+    /// Row under the mouse, the only one that gets its action buttons built.
+    hovered: Option<u64>,
+    /// Message to point out after a jump.
+    focus: Option<(u64, Task<()>)>,
+    /// Members by id, for avatars next to group messages.
+    pub faces: HashMap<u64, String>,
+}
+
+impl EventEmitter<Ask> for Timeline {}
+
+impl Timeline {
+    pub fn new(model: Entity<Model>, thread: Thread, cx: &mut Context<Self>) -> Self {
+        let list = ListState::new(0, ListAlignment::Bottom, px(300.));
+        list.set_follow_mode(FollowMode::Tail);
+        let weak = cx.weak_entity();
+        list.set_scroll_handler(move |e, _, cx| {
+            if e.visible_range.start < 15 {
+                weak.update(cx, |this, cx| this.load_older(cx)).ok();
+            }
+        });
+        Self {
+            model,
+            thread,
+            items: vec![],
+            list,
+            loaded: false,
+            loading: false,
+            end: false,
+            glide: Glide::default(),
+            detached: false,
+            hovered: None,
+            focus: None,
+            faces: HashMap::new(),
+        }
+    }
+
+    pub fn message(&self, id: u64, cli: u64) -> Option<&Message> {
+        self.items.iter().flat_map(Item::all).find(|m| if id != 0 { m.id == id } else { m.cli_id == cli })
+    }
+
+    pub fn follow_end(&mut self, cx: &mut Context<Self>) {
+        self.glide.stop();
+        if std::mem::take(&mut self.detached) {
+            // Start over from the newest page.
+            self.loaded = false;
+            self.model.read(cx).send(Cmd::Open(self.thread));
+        }
+        self.list.set_follow_mode(FollowMode::Tail);
+        cx.notify();
+    }
+
+    fn me(&self, cx: &App) -> u64 {
+        self.model.read(cx).me.as_ref().map_or(0, |m| m.id)
+    }
+
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        if self.loading || self.end || !self.loaded {
+            return;
+        }
+        let Some(i) = self.items.first() else { return };
+        self.loading = true;
+        self.model.read(cx).send(Cmd::Older(self.thread, i.m.ts, i.m.id));
+    }
+
+    /// The item holding a message that is still being sent.
+    fn position(&self, cli: u64) -> Option<usize> {
+        self.items.iter().position(|i| i.all().any(|m| m.cli_id == cli && m.id == 0))
+    }
+
+    /// Takes one message out of its item. Returns it, and drops the item when nothing is left.
+    fn take_out(&mut self, i: usize, hit: impl Fn(&Message) -> bool) {
+        if !hit(&self.items[i].m) {
+            self.items[i].album.retain(|m| !hit(m));
+        } else if self.items[i].album.is_empty() {
+            self.items.remove(i);
+            self.list.splice(i..i + 1, 0);
+        } else {
+            let mut album = std::mem::take(&mut self.items[i].album);
+            let head = album.remove(0);
+            self.items[i] = Item { album, ..Item::new(head) };
+        }
+        self.remeasure(i);
+    }
+
+    fn insert(&mut self, msg: Message) {
+        let same = |m: &Message| (msg.id != 0 && m.id == msg.id) || (msg.id == 0 && m.cli_id == msg.cli_id);
+        if self.items.iter().rev().any(|i| i.all().any(same)) {
+            return;
+        }
+        let at = self.items.partition_point(|i| i.m.ts <= msg.ts);
+        if at > 0 && self.items[at - 1].takes(&msg) {
+            self.items[at - 1].album.push(msg);
+            return self.remeasure(at - 1);
+        }
+        self.items.insert(at, Item::new(msg));
+        self.list.splice(at..at, 1);
+        // The row below may lose its date header or sender line; the one above its bottom padding.
+        self.remeasure(at + 1);
+        if at > 0 {
+            self.remeasure(at - 1);
+        }
+    }
+
+    fn remeasure(&self, ix: usize) {
+        if ix < self.items.len() {
+            self.list.remeasure_items(ix..ix + 1);
+        }
+    }
+
+    pub fn apply(&mut self, e: ChatEvent, cx: &mut Context<Self>) {
+        match e {
+            ChatEvent::Page { msgs, older: true, end } => {
+                self.loading = false;
+                self.end = end;
+                let older = build(msgs);
+                let n = older.len();
+                self.items.splice(0..0, older);
+                self.list.splice(0..0, n);
+                self.remeasure(n);
+                if n > 0 {
+                    self.remeasure(n - 1);
+                }
+            }
+            // A refresh from the server: keep the scroll position, add what is new.
+            ChatEvent::Page { msgs, end, .. } if self.loaded => {
+                self.end &= end;
+                msgs.into_iter().for_each(|m| self.insert(m));
+            }
+            ChatEvent::Page { msgs, end, .. } => {
+                self.loaded = true;
+                self.end = end;
+                self.items = build(msgs);
+                self.list.reset(self.items.len());
+                self.list.set_follow_mode(FollowMode::Tail);
+            }
+            ChatEvent::Around { msgs, focus, more } => {
+                let items = build(msgs);
+                let Some(at) = items.iter().position(|i| i.all().any(|m| m.id == focus)) else { return };
+                self.glide.stop();
+                self.items = items;
+                self.loaded = true;
+                self.loading = false;
+                self.end = false;
+                self.detached = more;
+                self.list.reset(self.items.len());
+                self.list.scroll_to(ListOffset { item_ix: at.saturating_sub(2), offset_in_item: px(0.) });
+                let clear = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    this.update(cx, |this, cx| {
+                        this.focus = None;
+                        cx.notify();
+                    })
+                    .ok();
+                });
+                self.focus = Some((focus, clear));
+            }
+            // Its place is past the loaded stretch.
+            ChatEvent::Message { msg, .. } if self.detached && msg.id != 0 => return,
+            ChatEvent::Message { msg, .. } => {
+                if self.detached {
+                    self.follow_end(cx);
+                }
+                self.insert(msg);
+                if self.items.len() > KEEP && self.list.is_following_tail() {
+                    let drop = self.items.len() - KEEP / 2;
+                    self.items.drain(..drop);
+                    self.items.shrink_to_fit();
+                    self.list.splice(0..drop, 0);
+                    self.end = false;
+                    self.remeasure(0);
+                }
+            }
+            ChatEvent::Updated(msg) => {
+                if let Some(i) = self.items.iter().position(|i| i.all().any(|m| m.id == msg.id)) {
+                    if self.items[i].album.is_empty() {
+                        self.items[i] = Item::new(msg);
+                        self.remeasure(i);
+                    } else {
+                        // A recalled or reacted photo leaves the grid; an unchanged kind goes straight back in.
+                        let id = msg.id;
+                        self.take_out(i, |m| m.id == id);
+                        self.insert(msg);
+                    }
+                }
+            }
+            ChatEvent::Sent { cli, id } => {
+                if let Some(i) = self.position(cli) {
+                    let item = &mut self.items[i];
+                    let mut all = std::iter::once(&mut item.m).chain(&mut item.album);
+                    if let Some(m) = all.find(|m| m.cli_id == cli && m.id == 0) {
+                        m.id = id;
+                        m.status = if id == 0 { Status::Failed } else { Status::Sent };
+                    }
+                    self.remeasure(i);
+                }
+            }
+            ChatEvent::Discarded(cli) => {
+                if let Some(i) = self.position(cli) {
+                    self.take_out(i, |m| m.cli_id == cli && m.id == 0);
+                }
+            }
+            ChatEvent::Receipt { id, status } => {
+                let me = self.me(cx);
+                for m in self.items.iter_mut().flat_map(|i| std::iter::once(&mut i.m).chain(&mut i.album)) {
+                    let ours = m.from == me && m.id != 0 && m.id <= id;
+                    if ours && m.status != Status::Failed && m.status != Status::Seen {
+                        m.status = status;
+                    }
+                }
+            }
+            ChatEvent::Typing(_) | ChatEvent::Members(_) | ChatEvent::Stickers(_) => return,
+        }
+        cx.notify();
+    }
+
+    // ---- scrolling ----
+
+    fn wheel(&mut self, e: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(start) = self.glide.push(e) else { return };
+        cx.stop_propagation();
+        if start {
+            self.tick(window, cx);
+        }
+    }
+
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            this.update(cx, |this, cx| {
+                let Some(d) = this.glide.step(Instant::now()) else { return };
+                this.scroll(-d, cx);
+                this.tick(window, cx);
+            })
+            .ok();
+        });
+    }
+
+    /// Positive moves towards newer messages.
+    pub fn scroll(&mut self, by: f32, cx: &mut Context<Self>) {
+        let at = self.list.scroll_px_offset_for_scrollbar();
+        // Not `scroll_by`: while following the end that one counts from past the last row and never leaves it.
+        self.list.set_offset_from_scrollbar(gpui::point(px(0.), at.y - px(by)));
+        let stuck = self.list.scroll_px_offset_for_scrollbar().y == at.y;
+        if stuck {
+            self.glide.stop();
+        }
+        if self.list.logical_scroll_top().item_ix < 15 {
+            self.load_older(cx);
+        }
+        cx.notify();
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn position_text(&self) -> String {
+        let top = self.list.logical_scroll_top().item_ix;
+        let id = self.items.get(top).map_or(0, |i| i.m.id);
+        format!("chat {}, trên cùng là tin {id}, đã nạp {}", self.thread.id, self.items.len())
+    }
+
+    // ---- rendering ----
+
+    fn item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let me = self.me(cx);
+        let Some(it) = self.items.get(ix) else { return div().into_any_element() };
+        let m = &it.m;
+        let mine = m.from == me;
+        let prev = ix.checked_sub(1).and_then(|i| self.items.get(i));
+        let new_day = prev.is_none_or(|p| p.day != it.day);
+        let first = new_day || prev.is_none_or(|p| p.m.from != m.from || m.ts - p.last_ts() > 300_000);
+        let next = self.items.get(ix + 1);
+        let tail = next.is_none_or(|n| n.day != it.day || n.m.from != m.from || n.m.ts - it.last_ts() > 300_000);
+        let group = self.thread.kind == Kind::Group;
+        let (id, cli) = (m.id, m.cli_id);
+        let quoted = m.quote.as_ref().map_or(0, |q| q.msg_id);
+        let pointed = self.focus.as_ref().is_some_and(|f| it.all().any(|m| m.id == f.0));
+
+        let face = (!mine && group).then(|| {
+            if tail {
+                let url = self.faces.get(&m.from).map_or("", String::as_str);
+                avatar(url, &it.name, 32., &c, window, cx)
+            } else {
+                div().w(px(32.)).flex_none().into_any_element()
+            }
+        });
+        let bare = matches!(m.body, Body::Sticker { .. } | Body::Photo { .. } | Body::Video { .. });
+        let status = mine.then(|| match m.status {
+            Status::Sending => icon("clock", 12., c.muted),
+            Status::Sent => icon("check", 12., c.muted),
+            Status::Delivered => icon("checks", 13., c.muted),
+            Status::Seen => icon("checks", 13., c.accent),
+            Status::Failed => icon("alert", 13., c.danger),
+        });
+        let sender = (group && !mine && first && !it.name.is_empty()).then(|| {
+            div().text_size(px(12.)).text_color(c.accent).font_weight(FontWeight::MEDIUM).child(it.name.clone())
+        });
+        let quote = it.quote.clone().map(|(name, text)| {
+            div()
+                .pl_2()
+                .border_l_2()
+                .border_color(c.accent)
+                .text_size(px(12.))
+                .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                .child(div().truncate().text_color(c.muted).child(text))
+                .id(("quote", ix))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.model.read(cx).send(Cmd::Jump(this.thread, quoted));
+                }))
+        });
+        // A run of messages shows its time once, at the end.
+        let stamped = tail || matches!(m.status, Status::Sending | Status::Failed);
+        let footer = stamped.then(|| {
+            div()
+                .flex()
+                .justify_end()
+                .items_center()
+                .gap_1()
+                .text_size(px(10.5))
+                .text_color(c.muted)
+                .child(it.clock.clone())
+                .children(status)
+        });
+        let badge = it.reacts.clone().map(|text| {
+            div()
+                .mt(px(-4.))
+                .mx_2()
+                .px_2()
+                .py(px(1.))
+                .rounded_full()
+                .bg(c.panel)
+                .border_1()
+                .border_color(c.border)
+                .text_size(px(12.))
+                .child(text)
+        });
+        let header = new_day.then(|| {
+            div().pt_4().pb_1().flex().justify_center().child(
+                div()
+                    .px_3()
+                    .py(px(2.))
+                    .rounded_full()
+                    .bg(c.border)
+                    .text_size(px(11.))
+                    .text_color(c.muted)
+                    .child(text::day_label(m.ts)),
+            )
+        });
+        let last = ix + 1 == self.items.len();
+        let bubble = div()
+            .max_w(px(540.))
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded(px(16.))
+            // Corners facing a neighbour of the same run are tighter, so the run reads as one block.
+            .when(mine && !first, |d| d.rounded_tr(px(5.)))
+            .when(mine && !tail, |d| d.rounded_br(px(5.)))
+            .when(!mine && !first, |d| d.rounded_tl(px(5.)))
+            .when(!mine && !tail, |d| d.rounded_bl(px(5.)))
+            .overflow_hidden()
+            .when(!bare, |d| d.px_3().py(px(7.)).bg(if mine { c.mine } else { c.theirs }))
+            .when(!bare && !mine, |d| d.shadow_xs())
+            .children(sender)
+            .children(quote)
+            .map(|d| {
+                let body = self.body(ix, &c, window, cx);
+                if matches!(self.items[ix].m.body, Body::Text { .. }) {
+                    // Short text keeps its time on the same line; long text wraps it below.
+                    let line = div().flex().flex_wrap().items_end().justify_end().gap_x_3();
+                    d.child(line.child(div().flex_grow(1.).min_w_0().max_w_full().child(body)).children(footer))
+                } else {
+                    d.child(body).children(footer)
+                }
+            })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                    cx.emit(Ask::Menu { at: e.position, id, cli });
+                }),
+            );
+
+        let actions = (id != 0 && self.hovered == Some(id) && !matches!(m.body, Body::Recalled)).then(|| {
+            let button = |tag: &'static str, name: &'static str| {
+                div()
+                    .id((tag, ix))
+                    .size(px(28.))
+                    .rounded_full()
+                    .bg(c.panel)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c.hover))
+                    .child(icon(name, 15., c.muted))
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    button("reply", "reply").on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Reply { id, cli }))),
+                )
+                .child(button("react", "smile").on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
+                    cx.emit(Ask::Menu { at: e.position(), id, cli });
+                })))
+        });
+
+        div()
+            .w_full()
+            .children(header)
+            .child(
+                div()
+                    .id(("msg", ix))
+                    .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                        let now = if *over { Some(id) } else { this.hovered.filter(|h| *h != id) };
+                        if now != this.hovered {
+                            this.hovered = now;
+                            cx.notify();
+                        }
+                    }))
+                    .when(pointed, |d| d.bg(c.accent.opacity(0.14)))
+                    .px_4()
+                    .pt(px(if first { 10. } else { 2. }))
+                    .flex()
+                    .gap_2()
+                    .items_end()
+                    .when(mine, |d| d.justify_end())
+                    .children(face)
+                    .map(|d| {
+                        let column = div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .map(|d| if mine { d.items_end() } else { d.items_start() })
+                            .child(bubble)
+                            .children(badge);
+                        if mine { d.children(actions).child(column) } else { d.child(column).children(actions) }
+                    }),
+            )
+            .when(last, |d| d.pb_3())
+            .into_any_element()
+    }
+
+    fn body(&self, ix: usize, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let it = &self.items[ix];
+        match &it.m.body {
+            Body::Text { .. } => rich_text(ix, it, c),
+            Body::Photo { .. } if !it.album.is_empty() => self.album(ix, c, window, cx),
+            Body::Photo { url, thumb, w, h, .. } => {
+                let full = if url.is_empty() { thumb.clone() } else { url.clone() };
+                let (w, h) = fit(*w, *h, PHOTO);
+                let pic = picture(("photo", ix), if thumb.is_empty() { url } else { thumb }, w, h, c, window, cx)
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::View(full.clone()))));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(pic)
+                    .when(!it.text.is_empty(), |d| d.child(rich_text(ix, it, c)))
+                    .into_any_element()
+            }
+            Body::Video { url, thumb, w, h, .. } => {
+                let (w, h) = fit(*w, *h, PHOTO);
+                let play = div().absolute().inset_0().flex().items_center().justify_center().child(
+                    div().size(px(48.)).rounded_full().bg(c.shade).flex().items_center().justify_center().child(icon(
+                        "play",
+                        22.,
+                        gpui::white(),
+                    )),
+                );
+                picture(("video", ix), thumb, w, h, c, window, cx)
+                    .child(play)
+                    .on_click(self.download(url, format!("zalo-{}.mp4", it.m.id), true))
+                    .into_any_element()
+            }
+            Body::Sticker { id, .. } => {
+                let url = self.model.update(cx, |m, _| m.sticker(*id)).unwrap_or_default();
+                let pic = images::get(&url, 130., window, cx);
+                div()
+                    .size(px(130.))
+                    .when_some(pic, |d, i| d.child(img(i).size_full().object_fit(ObjectFit::Contain)))
+                    .into_any_element()
+            }
+            Body::Voice { url } => card(("voice", ix), "mic", "Tin nhắn thoại".into(), "Nhấn để nghe".into(), c)
+                .on_click(self.download(url, format!("zalo-{}.m4a", it.m.id), true))
+                .into_any_element(),
+            Body::File { url, name, size } => card(("file", ix), "file", it.text.clone(), text::size(*size).into(), c)
+                .when(url.starts_with("https"), |d| {
+                    d.child(icon("down", 18., c.muted)).on_click(self.download(url, name.clone(), false))
+                })
+                .into_any_element(),
+            Body::Link { url, desc, thumb, .. } => {
+                let pic = images::get(thumb, 320., window, cx);
+                let href = url.clone();
+                let title = div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(c.accent);
+                div()
+                    .id(("link", ix))
+                    .w(px(320.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| open_link(&href, cx))
+                    .when_some(pic, |d, i| {
+                        d.child(img(i).w_full().h(px(150.)).rounded_md().object_fit(ObjectFit::Cover))
+                    })
+                    .child(title.child(it.text.clone()))
+                    .when(!desc.is_empty(), |d| {
+                        let desc = SharedString::from(desc);
+                        d.child(div().text_size(px(12.)).text_color(c.muted).line_clamp(3).child(desc))
+                    })
+                    .into_any_element()
+            }
+            Body::Location { lat, lng, .. } => {
+                let url = format!("https://www.google.com/maps?q={lat},{lng}");
+                card(("place", ix), "place", "Vị trí".into(), it.text.clone(), c)
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                    .into_any_element()
+            }
+            Body::Recalled | Body::Other { .. } => {
+                div().text_size(px(13.)).text_color(c.muted).italic().child(it.text.clone()).into_any_element()
+            }
+        }
+    }
+
+    fn album(&self, ix: usize, c: &Colors, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        const GAP: f32 = 3.;
+        let it = &self.items[ix];
+        let columns = if matches!(it.album.len(), 1 | 3) { 2. } else { 3. };
+        let side = ((PHOTO - GAP * (columns - 1.)) / columns).floor();
+        let cells: Vec<_> = it
+            .all()
+            .enumerate()
+            .filter_map(|(k, m)| {
+                let Body::Photo { url, thumb, .. } = &m.body else { return None };
+                let full = if url.is_empty() { thumb.clone() } else { url.clone() };
+                let (id, cli) = (m.id, m.cli_id);
+                let src = if thumb.is_empty() { url } else { thumb };
+                Some(
+                    picture(("album", ix * 16 + k), src, side, side, c, window, cx)
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::View(full.clone()))))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |_, e: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                cx.emit(Ask::Menu { at: e.position, id, cli });
+                            }),
+                        ),
+                )
+            })
+            .collect();
+        div().w(px(PHOTO)).flex().flex_wrap().gap(px(GAP)).children(cells).into_any_element()
+    }
+
+    fn download(
+        &self,
+        url: &str,
+        name: String,
+        open: bool,
+    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + use<> {
+        let (model, url) = (self.model.clone(), url.to_owned());
+        move |_, _, cx| model.read(cx).send(Cmd::Download { url: url.clone(), name: name.clone(), open })
+    }
+}
+
+/// Fixed-size frame, so the list does not jump when the picture arrives.
+fn picture(
+    id: (&'static str, usize),
+    url: &str,
+    w: f32,
+    h: f32,
+    c: &Colors,
+    window: &Window,
+    cx: &mut App,
+) -> gpui::Stateful<gpui::Div> {
+    let pic = images::get(url, w.max(h), window, cx);
+    div()
+        .id(id)
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .rounded(px(12.))
+        .overflow_hidden()
+        .bg(c.border)
+        .cursor_pointer()
+        .when_some(pic, |d, i| d.child(img(i).size_full().rounded(px(12.)).object_fit(ObjectFit::Cover)))
+}
+
+fn fit(w: u32, h: u32, max: f32) -> (f32, f32) {
+    if w == 0 || h == 0 {
+        return (240., 180.);
+    }
+    let (w, h) = (w as f32, h as f32);
+    let k = (max / w.max(h)).min(1.);
+    ((w * k).max(80.), (h * k).max(60.))
+}
+
+fn open_link(url: &str, cx: &mut App) {
+    let url = text::href(url);
+    // Anything but the web could start a local program.
+    if url.starts_with("https://") || url.starts_with("http://") {
+        cx.open_url(&url);
+    }
+}
+
+fn rich_text(ix: usize, it: &Item, c: &Colors) -> AnyElement {
+    let base = div().text_size(px(14.)).line_height(relative(1.4));
+    if it.links.is_empty() {
+        return base.child(SelectableText::new(("sel", ix), it.text.clone())).into_any_element();
+    }
+    let style = HighlightStyle {
+        color: Some(c.accent),
+        underline: Some(UnderlineStyle { thickness: px(1.), color: Some(c.accent), wavy: false }),
+        ..Default::default()
+    };
+    let text = it.text.clone();
+    let ranges = it.links.clone();
+    let styled = StyledText::new(it.text.clone()).with_highlights(it.links.iter().map(|r| (r.clone(), style)));
+    let click = move |i: usize, _: &mut Window, cx: &mut App| open_link(&text[ranges[i].clone()], cx);
+    base.child(InteractiveText::new(("text", ix), styled).on_click(it.links.clone(), click)).into_any_element()
+}
+
+fn card(
+    id: (&'static str, usize),
+    name: &'static str,
+    title: SharedString,
+    sub: SharedString,
+    c: &Colors,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .min_w(px(220.))
+        .flex()
+        .items_center()
+        .gap_3()
+        .cursor_pointer()
+        .child(
+            div()
+                .size(px(38.))
+                .flex_none()
+                .rounded_lg()
+                .bg(c.accent.opacity(0.16))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(name, 20., c.accent)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().truncate().text_size(px(12.)).text_color(c.muted).child(sub)),
+        )
+}
+
+impl Render for Timeline {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = colors(cx);
+        let away = self.detached || (!self.list.is_following_tail() && self.items.len() > 10);
+        div()
+            .size_full()
+            .relative()
+            .bg(linear_gradient(155., linear_color_stop(c.bg, 0.), linear_color_stop(c.bg_far, 1.)))
+            .when(self.loaded && self.items.is_empty(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .text_size(px(13.))
+                        .text_color(c.muted)
+                        .child(icon("chat", 40., c.muted.opacity(0.5)))
+                        .child("Chưa có tin nhắn nào trên máy này")
+                        .child(
+                            div()
+                                .id("sync-here")
+                                .px_4()
+                                .py_2()
+                                .rounded_full()
+                                .bg(c.accent)
+                                .text_color(c.on_accent)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(Ask::Sync)))
+                                .child("Đồng bộ từ điện thoại"),
+                        ),
+                )
+            })
+            .child(list(self.list.clone(), cx.processor(Self::item)).size_full())
+            // Painted above the list, so it sees the wheel first and can ease it.
+            .child(div().absolute().inset_0().on_scroll(cx.listener(Self::wheel)))
+            .child(Scrollbar::vertical(&self.list))
+            .when(away, |d| {
+                d.child(
+                    div()
+                        .id("to-end")
+                        .absolute()
+                        .bottom_4()
+                        .right_4()
+                        .size(px(38.))
+                        .rounded_full()
+                        .bg(c.panel)
+                        .border_1()
+                        .border_color(c.border)
+                        .shadow_md()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| this.follow_end(cx)))
+                        .child(icon("arrow", 18., c.muted)),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn photo(id: u64, from: u64, ts: i64) -> Message {
+        let body = Body::Photo { url: "u".into(), thumb: "t".into(), w: 1, h: 1, caption: String::new() };
+        let msg_type = "chat.photo".into();
+        Message {
+            id,
+            cli_id: id,
+            from,
+            from_name: "".into(),
+            ts,
+            msg_type,
+            body,
+            quote: None,
+            status: Status::Sent,
+            reacts: vec![],
+        }
+    }
+
+    #[test]
+    fn photos_in_a_row_form_one_grid() {
+        let mut text = photo(9, 1, 3_500);
+        text.body = Body::Text { text: "x".into() };
+        let items = build(vec![
+            photo(1, 1, 1_000),
+            photo(2, 1, 2_000),
+            photo(3, 2, 3_000),
+            text,
+            photo(4, 1, 4_000),
+            photo(5, 1, 90_000),
+        ]);
+        let sizes: Vec<usize> = items.iter().map(|i| i.all().count()).collect();
+        assert_eq!(sizes, [2, 1, 1, 1, 1]);
+        let many = build((0..12).map(|i| photo(i + 1, 1, i as i64 * 1_000)).collect());
+        assert_eq!(many.iter().map(|i| i.all().count()).collect::<Vec<_>>(), [9, 3]);
+    }
+
+    #[test]
+    fn photo_frames() {
+        assert_eq!(fit(0, 10, 300.), (240., 180.));
+        assert_eq!(fit(600, 300, 300.), (300., 150.));
+        assert_eq!(fit(100, 100, 300.), (100., 100.));
+        assert_eq!(fit(10_000, 10, 300.), (300., 60.));
+    }
+}
