@@ -1,7 +1,7 @@
 //! Window-independent state. It outlives the window so the app can sit in the tray with almost nothing loaded.
 
 use crate::{
-    images, text,
+    images, preview, text,
     update::{self, Release},
 };
 use gpui::{App, AppContext, Context, EventEmitter, RenderImage, SharedString, Task};
@@ -784,6 +784,7 @@ impl Model {
                                 self.send(Cmd::Members(t.id));
                             }
                             images::retry(cx);
+                            preview::retry(cx);
                             cx.emit(Changed::Transfers);
                         }
                         Net::Replaced if !self.window_active => {

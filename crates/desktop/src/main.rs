@@ -5,6 +5,7 @@ mod audio;
 mod bench;
 mod chat;
 mod clipboard;
+mod code;
 #[cfg(windows)]
 mod film;
 mod friend;
@@ -21,6 +22,7 @@ mod pin;
 mod player;
 #[cfg(windows)]
 mod popup;
+mod preview;
 mod settings;
 mod shell;
 mod sidebar;
@@ -28,6 +30,7 @@ mod stickers;
 mod text;
 mod theme;
 mod timeline;
+mod tip;
 #[cfg(windows)]
 mod tray;
 mod update;
@@ -111,6 +114,7 @@ fn main() {
         theme::apply(cx.global::<Settings>().appearance(cx.window_appearance()), cx);
         images::init(engine.clone(), cx);
         audio::init(engine.clone(), cx);
+        preview::init(engine.clone(), cx);
         let drafts = offline.is_none().then(|| model::data_dir().join("drafts.json"));
         let model = cx.new(|_| Model::new(engine.clone(), first, drafts));
 

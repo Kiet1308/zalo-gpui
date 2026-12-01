@@ -5,6 +5,7 @@ use crate::{
     settings::{self, Settings, ThemeChoice},
     text,
     theme::{Colors, appear, colors, icon, pt},
+    tip::tip,
 };
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, HighlightStyle, MouseButton, MouseDownEvent, ObjectFit, Pixels,
@@ -559,6 +560,11 @@ impl Sidebar {
                     let cmd = answer.map_or(Cmd::UndoRequest(id), |yes| Cmd::AnswerRequest(id, yes));
                     this.model.update(cx, |m, cx| m.settle_request(id, cmd, cx));
                 }))
+                .tooltip(tip(match answer {
+                    Some(true) => "Đồng ý",
+                    Some(false) => "Từ chối",
+                    None => "Thu hồi lời mời",
+                }))
                 .child(icon(name, 17., color))
         };
         let row = div()
@@ -780,6 +786,10 @@ impl Sidebar {
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.model.update(cx, |_, cx| cx.emit(Changed::Dialog(d)));
             }))
+            .tooltip(tip(match d {
+                Dialog::NewGroup => "Tạo nhóm",
+                _ => "Thêm bạn",
+            }))
             .child(icon(name, 19., c.muted))
             .into_any_element()
     }
@@ -834,6 +844,10 @@ impl Sidebar {
                 this.rebuild(cx);
             }))
             .relative()
+            .tooltip(tip(match tab {
+                Tab::Chats => "Tin nhắn",
+                Tab::People => "Danh bạ",
+            }))
             .child(icon(name, 22., c.rail_text))
             .when(tab == Tab::People && self.model.read(cx).asked() > 0, |d| {
                 d.child(div().absolute().top(px(8.)).right(px(8.)).size(px(9.)).rounded_full().bg(c.danger))
@@ -938,6 +952,7 @@ impl Render for Sidebar {
                                 this.confirm_exit = false;
                                 cx.notify();
                             }))
+                            .tooltip(tip("Cài đặt"))
                             .child(icon("sliders", 21., c.rail_text)),
                     ),
             )

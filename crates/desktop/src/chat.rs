@@ -14,6 +14,7 @@ use crate::{
     text,
     theme::{appear, colors, icon, pt},
     timeline::{Ask, Timeline},
+    tip::tip,
 };
 use gpui::{
     AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
@@ -164,6 +165,27 @@ fn write_temp(name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
     let path = dir.join(name);
     std::fs::write(&path, bytes)?;
     Ok(path)
+}
+
+/// What a button does, for those who do not guess it from the picture.
+fn label(id: &'static str) -> &'static str {
+    match id {
+        "find" => "Tìm trong trò chuyện (Ctrl+F)",
+        "find-older" => "Kết quả cũ hơn",
+        "find-newer" => "Kết quả mới hơn",
+        "find-close" => "Đóng tìm kiếm",
+        "media" => "Ảnh, tệp, liên kết",
+        "members" => "Thành viên nhóm",
+        "sticker" => "Nhãn dán",
+        "emoji" => "Biểu tượng cảm xúc",
+        "attach" => "Gửi tệp, ảnh, video, thư mục",
+        "record" => "Ghi âm",
+        "record-cancel" => "Huỷ ghi âm",
+        "record-send" => "Gửi bản ghi âm",
+        "cancel-reply" => "Bỏ trả lời",
+        "send" => "Gửi (Enter)",
+        _ => "",
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -386,8 +408,10 @@ impl Chat {
             }
             ChatEvent::Members { list, owner, deputies } => {
                 let faces = list.iter().map(|c| (c.id, c.avatar.clone())).collect();
+                let names = list.iter().map(|c| (c.id, c.name.clone())).collect();
                 self.timeline.update(cx, |t, cx| {
                     t.faces = faces;
+                    t.names = names;
                     cx.notify();
                 });
                 if let Some(group) = &self.group {
@@ -1218,6 +1242,7 @@ impl Chat {
             .cursor_pointer()
             .when(on, |d| d.bg(c.selected))
             .hover(|s| s.bg(c.hover))
+            .tooltip(tip(label(id)))
             .on_click(cx.listener(f))
             .child(icon(name, 20., if on { c.accent } else { c.muted }))
             .into_any_element()
@@ -1822,6 +1847,12 @@ impl Chat {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.opacity(0.8))
+                .tooltip(tip(match id {
+                    "save" => "Lưu ảnh",
+                    "prev" => "Ảnh trước",
+                    "next" => "Ảnh sau",
+                    _ => "Đóng (Esc)",
+                }))
                 .child(icon(name, 20., gpui::white()))
         };
         let side = |d: gpui::Div| d.absolute().top_0().bottom_0().flex().items_center();

@@ -1,6 +1,6 @@
 # Drives a running window with posted messages (the real mouse is untouched) and saves a picture of it.
 # -Attach uses the instance that is already running and leaves it running.
-# Usage: shot.ps1 -Exe <exe> -Out <png> [-Arguments a,b] [-Clicks "x,y","r:x,y","w:x,y,notches","d:x,y,x,y"] [-Type text]
+# Usage: shot.ps1 -Exe <exe> -Out <png> [-Arguments a,b] [-Clicks "x,y","r:x,y","w:x,y,notches","d:x,y,x,y","m:x,y"] [-Type text]
 param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Out, [string[]]$Arguments = @(), [string[]]$Clicks = @(), [string]$Type = "", [switch]$Attach)
 
 Add-Type -AssemblyName System.Drawing
@@ -40,6 +40,13 @@ foreach ($c in $Clicks) {
     if ($c.StartsWith("t:")) {
         foreach ($ch in $c.Substring(2).ToCharArray()) { [void][W]::PostMessageW($h, 0x102, [IntPtr][int]$ch, [IntPtr]1); Start-Sleep -Milliseconds 15 }
         Start-Sleep -Milliseconds 300
+        continue
+    }
+    if ($c.StartsWith("m:")) {
+        # The mouse comes to rest.
+        $n = $c.Substring(2).Split(",") | ForEach-Object { [int]$_ }
+        foreach ($k in 3, 2, 1, 0) { [void][W]::PostMessageW($h, 0x200, [IntPtr]0, (At ($n[0] - $k - $dx) ($n[1] - $dy))); Start-Sleep -Milliseconds 60 }
+        Start-Sleep -Milliseconds 900
         continue
     }
     if ($c.StartsWith("d:")) {

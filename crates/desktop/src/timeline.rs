@@ -6,15 +6,17 @@ use crate::{
     images,
     model::{ChatEvent, Model},
     player::Film,
+    preview::{self, Loaded, PreviewsHandle},
     sidebar::avatar,
     text,
     theme::{Colors, colors, icon, pt},
+    tip::{Tip, tip},
 };
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FollowMode, FontWeight, HighlightStyle,
-    InteractiveText, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point,
-    ScrollEvent, SharedString, StyledText, Task, UnderlineStyle, Window, canvas, div, img, linear_color_stop,
-    linear_gradient, list, prelude::*, px, relative,
+    AnyElement, AnyView, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FollowMode, FontWeight,
+    HighlightStyle, InteractiveText, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, ObjectFit,
+    Pixels, Point, ScrollEvent, SharedString, StyledText, Task, UnderlineStyle, Window, canvas, div, img,
+    linear_color_stop, linear_gradient, list, prelude::*, px, relative,
 };
 use gpui_base::{Scrollbar, SelectableText};
 use std::{
@@ -171,6 +173,8 @@ pub struct Timeline {
     focus: Option<(u64, Task<()>)>,
     /// Members by id, for avatars next to group messages.
     pub faces: HashMap<u64, String>,
+    /// Their names, for who reacted.
+    pub names: HashMap<u64, String>,
 }
 
 impl EventEmitter<Ask> for Timeline {}
@@ -189,6 +193,15 @@ impl Timeline {
         // Only what is being played moves, and only while it does.
         let audio = cx.global::<AudioHandle>().0.clone();
         cx.observe(&audio, |_, _, cx| cx.notify()).detach();
+        let previews = cx.global::<PreviewsHandle>().0.clone();
+        cx.subscribe(&previews, |this, _, Loaded(url), cx| {
+            let of = |i: &Item| matches!(&i.m.body, Body::File { url: u, .. } if u == url);
+            if let Some(i) = this.items.iter().position(of) {
+                this.remeasure(i);
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             model,
             thread,
@@ -208,6 +221,7 @@ impl Timeline {
             hovered: None,
             focus: None,
             faces: HashMap::new(),
+            names: HashMap::new(),
         }
     }
 
@@ -411,6 +425,11 @@ impl Timeline {
             ChatEvent::Updated(msg) => {
                 if let Some(i) = self.items.iter().position(|i| i.all().any(|m| m.id == msg.id)) {
                     if self.items[i].album.is_empty() {
+                        if let (Body::File { url: old, .. }, Body::File { url: new, .. }) =
+                            (&self.items[i].m.body, &msg.body)
+                        {
+                            preview::alias(old, new, cx);
+                        }
                         self.items[i] = Item::new(msg);
                         self.remeasure(i);
                     } else {
@@ -667,6 +686,8 @@ impl Timeline {
                 .cursor_pointer()
                 .hover(|s| s.bg(c.hover))
                 .on_click(cx.listener(move |_, e: &ClickEvent, _, cx| cx.emit(Ask::Reacts { at: e.position(), id })))
+                .tooltip_show_delay(Duration::from_millis(350))
+                .tooltip(self.who_reacted(id, cx))
                 .mt(px(-4.))
                 .mx_2()
                 .px_2()
@@ -758,11 +779,14 @@ impl Timeline {
                     .gap_1()
                     .child(
                         button("reply", "reply")
+                            .tooltip(tip("Trả lời"))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Reply { id, cli }))),
                     )
-                    .child(button("react", "smile").on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
-                        cx.emit(Ask::Menu { at: e.position(), id, cli });
-                    })))
+                    .child(button("react", "smile").tooltip(tip("Thả cảm xúc")).on_click(cx.listener(
+                        move |_, e: &ClickEvent, _, cx| {
+                            cx.emit(Ask::Menu { at: e.position(), id, cli });
+                        },
+                    )))
             });
 
         let divider = self.unread_at.is_some_and(|u| u == it.m.id).then(|| {
@@ -903,13 +927,35 @@ impl Timeline {
                     side.child(icon("down", 18., c.muted))
                 };
                 // Wide enough for the progress line, so the bubble keeps its size.
-                card(("file", ix), "file", it.text.clone(), sub, c)
+                let row = card(("file", ix), "file", it.text.clone(), sub, c)
                     .w(px(290.))
                     .max_w_full()
                     .min_w_0()
                     .when(remote, |d| d.child(side).on_click(self.download(url, name.clone(), false)))
-                    .children(self.bar(url, c, cx))
-                    .into_any_element()
+                    .children(self.bar(url, c, cx));
+                let wanted = preview::wanted(name, *size);
+                let peek = if wanted { preview::element(url, name, *size, c, cx) } else { None };
+                match peek {
+                    None => row.into_any_element(),
+                    Some(peek) => div()
+                        .w(px(380.))
+                        .max_w_full()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(row.w_full())
+                        .child(
+                            div()
+                                .id(("peek", ix))
+                                .when(remote, |d| {
+                                    d.cursor_pointer()
+                                        .on_click(self.download(url, name.clone(), true))
+                                        .tooltip(tip("Mở tệp"))
+                                })
+                                .child(peek),
+                        )
+                        .into_any_element(),
+                }
             }
             Body::Link { url, desc, thumb, .. } => {
                 let pic = images::get(thumb, 320., window, cx);
@@ -1090,6 +1136,45 @@ impl Timeline {
     ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + use<> {
         let (model, url) = (self.model.clone(), url.to_owned());
         move |_, _, cx| model.update(cx, |m, cx| m.open_file(&url, &name, open, cx))
+    }
+
+    /// Says who reacted, and how, when the mouse rests on it.
+    fn who_reacted(&self, id: u64, cx: &Context<Self>) -> impl Fn(&mut Window, &mut App) -> AnyView + use<> {
+        let this = cx.weak_entity();
+        move |_, cx| {
+            let lines = this.update(cx, |this, cx| this.reactions(id, cx)).unwrap_or_default();
+            cx.new(|_| Tip(lines)).into()
+        }
+    }
+
+    /// Each kind of reaction with the names of those who gave it.
+    fn reactions(&self, id: u64, cx: &App) -> Vec<(SharedString, SharedString)> {
+        const NAMES: usize = 10;
+        let Some(m) = self.message(id, 0) else { return vec![] };
+        let me = self.me(cx);
+        let name = |uid: u64| match self.names.get(&uid) {
+            _ if uid == me => "Bạn".to_owned(),
+            Some(n) => n.clone(),
+            None => self.model.read(cx).describe(Thread { kind: Kind::User, id: uid }).0.to_string(),
+        };
+        let mut kinds: Vec<(&'static str, Vec<u64>)> = vec![];
+        for (uid, code) in &m.reacts {
+            let e = reaction_emoji(code);
+            match kinds.iter_mut().find(|k| k.0 == e) {
+                Some(k) => k.1.push(*uid),
+                None => kinds.push((e, vec![*uid])),
+            }
+        }
+        kinds
+            .into_iter()
+            .map(|(e, who)| {
+                let mut line = who.iter().take(NAMES).map(|u| name(*u)).collect::<Vec<_>>().join(", ");
+                if who.len() > NAMES {
+                    line = format!("{line} và {} người khác", who.len() - NAMES);
+                }
+                (e.into(), line.into())
+            })
+            .collect()
     }
 
     /// Progress along the bottom edge. Laid over the content, so the row keeps its height.

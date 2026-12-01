@@ -6,6 +6,7 @@ use crate::{
     shell::BAR,
     sidebar::{avatar, direct},
     theme::{appear, colors, icon, pt},
+    tip::tip,
 };
 use gpui::{
     AnyElement, Context, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription,
@@ -272,6 +273,7 @@ impl Render for GroupPanel {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.bg(c.hover))
+                .tooltip(tip(if id == "group-add" { "Thêm người" } else { "Đổi tên nhóm" }))
                 .child(icon(name, 17., c.muted))
         };
         let button =

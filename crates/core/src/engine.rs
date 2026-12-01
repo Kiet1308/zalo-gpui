@@ -87,6 +87,8 @@ pub enum Cmd {
     /// What is in one; 0 for what was used last.
     Pack(u64),
     Fetch(String, oneshot::Sender<Option<Vec<u8>>>),
+    /// The beginning of a file.
+    Peek(String, oneshot::Sender<Option<Vec<u8>>>),
     /// The cached copy turned out to be useless.
     Forget(String),
     Download {
@@ -318,6 +320,13 @@ impl Engine {
             commands.send(Cmd::Fetch(url, tx)).ok()?;
             rx.blocking_recv().ok()?
         }
+    }
+
+    /// The first few kilobytes of a file.
+    pub fn peek(&self, url: String) -> oneshot::Receiver<Option<Vec<u8>>> {
+        let (tx, rx) = oneshot::channel();
+        self.send(Cmd::Peek(url, tx));
+        rx
     }
 
     pub fn fetch(&self, url: String) -> oneshot::Receiver<Option<Vec<u8>>> {
@@ -1648,6 +1657,10 @@ impl Ctx {
                 let _ = tx.send(self.fetch(&url).await);
                 Ok(())
             }
+            Cmd::Peek(url, tx) => {
+                let _ = tx.send(self.peek(&url).await);
+                Ok(())
+            }
             Cmd::Forget(url) => {
                 let _ = std::fs::remove_file(self.cache_path(&as_jpeg(&url)));
                 Ok(())
@@ -2544,6 +2557,42 @@ impl Ctx {
         let part = path.with_extension("part");
         let copy = buf.clone();
         tokio::task::spawn_blocking(move || std::fs::write(&part, copy).and_then(|_| std::fs::rename(&part, &path)));
+        Some(buf)
+    }
+
+    /// The beginning of a file, from this computer if it is here, else no more of it than needed.
+    async fn peek(&self, url: &str) -> Option<Vec<u8>> {
+        const PEEK: usize = 8 << 10;
+        let first = |path: PathBuf| {
+            use std::io::Read;
+            let mut buf = vec![];
+            std::fs::File::open(path).ok()?.take(PEEK as u64).read_to_end(&mut buf).ok()?;
+            Some(buf)
+        };
+        let saved = || self.store.get(&format!("saved:{url}")).map(PathBuf::from);
+        if let Some(path) = self.store.own_file(url).or_else(saved).filter(|p| p.is_file()) {
+            return tokio::task::spawn_blocking(move || first(path)).await.ok()?;
+        }
+        let path = self.cache_path(&format!("{url}#peek"));
+        let file = path.clone();
+        if let Ok(Some(hit)) = tokio::task::spawn_blocking(move || read_cached(&file)).await {
+            return Some(hit);
+        }
+        let url = url::Url::parse(url).ok().filter(media_allowed)?;
+        let _slot = self.media_slots.acquire().await.ok()?;
+        let range = format!("bytes=0-{}", PEEK - 1);
+        let res = self.media.get(url).header(reqwest::header::RANGE, range).send().await.ok()?;
+        let mut res = res.error_for_status().ok()?;
+        let mut buf = vec![];
+        // A server that ignores the range is left after what is needed.
+        while buf.len() < PEEK
+            && let Some(chunk) = res.chunk().await.ok()?
+        {
+            buf.extend_from_slice(&chunk);
+        }
+        buf.truncate(PEEK);
+        let copy = buf.clone();
+        tokio::task::spawn_blocking(move || std::fs::write(path, copy));
         Some(buf)
     }
 

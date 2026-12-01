@@ -6,6 +6,7 @@ use crate::{
     model::Model,
     settings, text,
     theme::{colors, icon, pt},
+    tip::tip,
 };
 use gpui::{
     Bounds, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -316,6 +317,13 @@ impl Render for VideoView {
                 .justify_center()
                 .cursor_pointer()
                 .hover(|s| s.bg(white.opacity(0.14)))
+                .tooltip(tip(match id {
+                    "video-save" => "Lưu video",
+                    "video-close" => "Đóng (Esc)",
+                    "video-play" => "Phát, dừng (phím cách)",
+                    "video-mute" => "Tắt, bật tiếng (M)",
+                    _ => "Toàn màn hình (F)",
+                }))
                 .child(icon(name, 20., white))
         };
         // Room for the picture, and the picture in the middle of it.
