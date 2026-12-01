@@ -66,6 +66,10 @@ pub enum ChatEvent {
         focus: u64,
         more: bool,
     },
+    Found {
+        query: String,
+        ids: Vec<u64>,
+    },
     Message {
         msg: Message,
         live: bool,
@@ -97,6 +101,7 @@ pub enum Changed {
     /// Keyboard commands, handled by the window.
     Dismiss,
     FocusSearch,
+    Find,
     Chat(Thread, Rc<std::cell::RefCell<Option<ChatEvent>>>),
 }
 
@@ -407,6 +412,18 @@ impl Model {
         cx.emit(Changed::Lists);
     }
 
+    /// Opens the conversation so many places further down the list.
+    pub fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let at = self.rows.iter().position(|r| Some(r.conv.thread) == self.open);
+        let next = match at {
+            Some(i) => i.checked_add_signed(by),
+            None => Some(0),
+        };
+        if let Some(t) = next.and_then(|i| self.rows.get(i)).map(|r| r.conv.thread) {
+            self.select(t, cx);
+        }
+    }
+
     /// Opens a conversation at one message.
     pub fn select_at(&mut self, t: Thread, id: u64, cx: &mut Context<Self>) {
         self.select(t, cx);
@@ -506,15 +523,20 @@ impl Model {
             }
             Event::NeedLogin(error) => {
                 self.sync = None;
-                // First time here: fetch a code right away. After a failure, wait for the user.
-                self.login = if error.is_none() { Login::Loading } else { Login::Out { error } };
+                // First time here, or the session ended: fetch a code right away. After failed attempts, wait.
+                let ended = matches!(self.login, Login::In | Login::Out { error: None });
+                let left = error.is_none();
+                self.login = if left || ended { Login::Loading } else { Login::Out { error: error.clone() } };
                 if matches!(self.login, Login::Loading) {
                     self.send(Cmd::StartQr);
+                }
+                if let Some(e) = error.filter(|_| ended) {
+                    self.notify_user(e, cx);
                 }
                 self.me = None;
                 self.open = None;
                 // A session that ended by itself may well be the same person signing in again.
-                if matches!(self.login, Login::Loading) {
+                if left {
                     self.drafts.clear();
                     self.save_drafts();
                 }
@@ -624,6 +646,7 @@ impl Model {
                     self.notify_away("missed", "Zalo GPUI", format!("{n} tin nhắn mới trong lúc mất kết nối"), cx);
                 }
             }
+            Event::Found { thread, query, ids } => self.chat(thread, ChatEvent::Found { query, ids }, cx),
             Event::Newer { thread, msgs, end } => self.chat(thread, ChatEvent::Newer { msgs, end }, cx),
             Event::Message { thread, msg, live } => {
                 if live {

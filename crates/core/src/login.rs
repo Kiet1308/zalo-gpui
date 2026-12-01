@@ -191,6 +191,7 @@ impl Client {
             chunk: or(&share["chunk_size_file"], 3 << 20) as usize,
             max_file_mb: or(&share["max_size_share_file_v3"], 1024) as u64,
             phonebook: int_of(&server["extra_ver"]["phonebook"]),
+            cloud: id_of(&info["send2me_id"]),
         })
     }
 
@@ -228,6 +229,8 @@ pub struct Account {
     pub chunk: usize,
     pub max_file_mb: u64,
     pub phonebook: i64,
+    /// The conversation with oneself, 0 when the account has none.
+    pub cloud: u64,
 }
 
 /// The server currently misspells this field.

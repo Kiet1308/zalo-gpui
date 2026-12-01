@@ -41,6 +41,8 @@ impl std::fmt::Display for Error {
                 Some(s) => write!(f, "Máy chủ Zalo từ chối yêu cầu ({})", s.as_u16()),
                 None => write!(f, "Kết nối mạng bị gián đoạn"),
             },
+            // Zalo ends a session when the account signs in on the web somewhere else.
+            Error::Api { code: 102, .. } => write!(f, "Phiên đăng nhập đã hết hạn, hãy quét lại mã QR"),
             Error::Api { code, message } => write!(f, "{message} (mã {code})"),
             Error::Crypto(e) => write!(f, "Lỗi giải mã: {e}"),
             Error::Db(e) => write!(f, "Lỗi dữ liệu: {e}"),

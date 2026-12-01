@@ -19,6 +19,10 @@ pub struct Settings {
     /// Left, top, width, height.
     pub bounds: Option<[f32; 4]>,
     pub maximized: bool,
+    /// No sound for new messages.
+    pub quiet: bool,
+    /// Emoji used last, newest first.
+    pub emoji: Vec<String>,
 }
 
 impl Global for Settings {}
@@ -46,6 +50,21 @@ impl Settings {
     }
 }
 
+pub fn set_quiet(quiet: bool, cx: &mut App) {
+    let s = cx.global_mut::<Settings>();
+    s.quiet = quiet;
+    s.save();
+}
+
+/// Remembers an emoji as the one used last.
+pub fn used_emoji(e: &str, cx: &mut App) {
+    let s = cx.global_mut::<Settings>();
+    s.emoji.retain(|x| x != e);
+    s.emoji.insert(0, e.to_owned());
+    s.emoji.truncate(16);
+    s.save();
+}
+
 pub fn set_theme(choice: ThemeChoice, window: &Window, cx: &mut App) {
     let s = cx.global_mut::<Settings>();
     s.theme = choice;
@@ -71,7 +90,7 @@ fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
 
 /// The system's message sound and a flashing taskbar button.
 #[cfg(windows)]
-pub fn alert(window: &Window) {
+pub fn alert(quiet: bool, window: &Window) {
     use windows_sys::Win32::{
         Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT},
         UI::WindowsAndMessaging::{FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx},
@@ -87,6 +106,9 @@ pub fn alert(window: &Window) {
     // SAFETY: the window is alive, the structure is complete and the sound name is a static string.
     unsafe {
         FlashWindowEx(&flash);
+        if quiet {
+            return;
+        }
         PlaySoundW(
             windows_sys::core::w!("Notification.IM"),
             std::ptr::null_mut(),

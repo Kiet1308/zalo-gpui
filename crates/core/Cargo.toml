@@ -8,6 +8,7 @@ aes = "0.8"
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 async-channel = "2"
 base64 = "0.22"
+bytes = "1"
 cbc = { version = "0.1", features = ["alloc"] }
 cookie_store = { version = "0.22", features = ["serde_json"] }
 flate2 = "1"

@@ -3,6 +3,8 @@
 #[cfg(all(windows, feature = "bench"))]
 mod bench;
 mod chat;
+mod clipboard;
+mod forward;
 mod glide;
 mod images;
 #[cfg(windows)]
@@ -23,7 +25,7 @@ use settings::Settings;
 use std::{path::PathBuf, rc::Rc};
 use zalo_core::Engine;
 
-actions!(zalo, [Dismiss, FocusSearch]);
+actions!(zalo, [Dismiss, FocusSearch, Find, NextChat, PreviousChat]);
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -75,7 +77,11 @@ fn main() {
         cx.bind_keys([
             KeyBinding::new("escape", Dismiss, None),
             KeyBinding::new("ctrl-k", FocusSearch, None),
-            KeyBinding::new("ctrl-f", FocusSearch, None),
+            KeyBinding::new("ctrl-f", Find, None),
+            KeyBinding::new("ctrl-tab", NextChat, None),
+            KeyBinding::new("ctrl-shift-tab", PreviousChat, None),
+            KeyBinding::new("alt-down", NextChat, None),
+            KeyBinding::new("alt-up", PreviousChat, None),
         ]);
         theme::apply(cx.global::<Settings>().appearance(cx.window_appearance()), cx);
         images::init(engine.clone(), cx);
@@ -87,6 +93,16 @@ fn main() {
         cx.on_action(move |_: &Dismiss, cx| m.update(cx, |_, cx| cx.emit(Changed::Dismiss)));
         let m = model.clone();
         cx.on_action(move |_: &FocusSearch, cx| m.update(cx, |_, cx| cx.emit(Changed::FocusSearch)));
+
+        let m = model.clone();
+        cx.on_action(move |_: &Find, cx| {
+            let open = m.read(cx).open.is_some();
+            m.update(cx, |_, cx| cx.emit(if open { Changed::Find } else { Changed::FocusSearch }));
+        });
+        let m = model.clone();
+        cx.on_action(move |_: &NextChat, cx| m.update(cx, |m, cx| m.step(1, cx)));
+        let m = model.clone();
+        cx.on_action(move |_: &PreviousChat, cx| m.update(cx, |m, cx| m.step(-1, cx)));
 
         let events = engine.events.clone();
         let weak = model.downgrade();

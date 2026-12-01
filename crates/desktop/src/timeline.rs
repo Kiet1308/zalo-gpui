@@ -409,7 +409,7 @@ impl Timeline {
                     }
                 }
             }
-            ChatEvent::Typing(_) | ChatEvent::Members(_) | ChatEvent::Stickers(_) => return,
+            ChatEvent::Typing(_) | ChatEvent::Members(_) | ChatEvent::Stickers(_) | ChatEvent::Found { .. } => return,
         }
         cx.notify();
     }

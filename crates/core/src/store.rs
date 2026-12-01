@@ -263,11 +263,13 @@ impl Store {
         if n > 0 {
             self.touch(t, m, unread)?;
         } else {
-            // Our local placeholder, stored before the echo came, or a message an earlier version could not read.
+            // Our local placeholder, stored before the echo came, or a message an earlier version could not read: as
+            // unknown, or as the text that came with a file.
             // Every lookup by id says `id > 0`, without which the index on it cannot be used.
             let sql = "UPDATE msg SET body = ?4, type = ?5, quote = COALESCE(quote, ?6)
                  WHERE kind = ?1 AND conv = ?2 AND id = ?3 AND id > 0
-                 AND (body ->> 'url' LIKE 'local:%' OR body ->> 't' = 'Other')";
+                 AND (body ->> 'url' LIKE 'local:%' OR body ->> 't' = 'Other'
+                 OR (body ->> 't' = 'Text' AND ?4 ->> 't' NOT IN ('Text', 'Other')))";
             let quote = m.quote.as_ref().map(serde_json::to_string).transpose()?;
             let key = params![t.kind as u8, t.id as i64, m.id as i64, body, m.msg_type, quote];
             if self.0.prepare_cached(sql)?.execute(key)? > 0 {
@@ -433,6 +435,18 @@ impl Store {
             Ok((Thread { kind: r.get::<_, u8>(9)?.into(), id: r.get::<_, i64>(10)? as u64 }, msg_row(r)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Messages of one conversation that contain `needle`, newest first.
+    pub fn search_in(&self, t: Thread, needle: &str, limit: u32) -> Result<Vec<u64>> {
+        // The trigger keeps `row` in step with msg, so walking the conversation and looking up each text is enough.
+        let mut q = self.0.prepare_cached(
+            "SELECT id FROM msg INDEXED BY msg_ts JOIN find ON row = msg.rowid
+             WHERE kind = ? AND conv = ? AND id > 0 AND instr(text, ?) ORDER BY msg.ts DESC, id DESC LIMIT ?",
+        )?;
+        let key = params![t.kind as u8, t.id as i64, crate::fold(needle), limit];
+        let rows = q.query_map(key, |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- stickers ----
@@ -630,6 +644,9 @@ mod tests {
         assert_eq!(ids("tai lieu"), [2, 1]);
         assert_eq!(ids("Tài Liệu"), [2, 1]);
         assert_eq!((ids("0%"), ids("_")), (vec![3], vec![]));
+        assert_eq!(s.search_in(T, "TAI lieu", 10).unwrap(), [2, 1]);
+        let other = Thread { id: T.id + 1, ..T };
+        assert!(s.search_in(other, "tai lieu", 10).unwrap().is_empty());
         s.recall(T, 2).unwrap();
         assert_eq!(ids("tai lieu"), [1]);
         s.wipe().unwrap();

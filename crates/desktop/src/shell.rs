@@ -71,7 +71,12 @@ impl Shell {
                     let search = this.sidebar.read(cx).search.clone();
                     search.update(cx, |s, cx| s.focus(window, cx));
                 }
-                Changed::Alert => alert(window),
+                Changed::Alert => alert(window, cx),
+                Changed::Find => {
+                    if let Some(chat) = this.chat.clone() {
+                        chat.update(cx, |c, cx| c.open_find(window, cx));
+                    }
+                }
                 Changed::Chat(..) | Changed::Transfers => {}
             }),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -353,11 +358,12 @@ fn title(unread: u32, window: &mut Window) {
     crate::tray::unread(unread);
 }
 
-fn alert(window: &Window) {
+fn alert(window: &Window, cx: &gpui::App) {
+    let quiet = cx.global::<settings::Settings>().quiet;
     #[cfg(windows)]
-    settings::alert(window);
+    settings::alert(quiet, window);
     #[cfg(not(windows))]
-    let _ = window;
+    let _ = (quiet, window);
 }
 
 impl Render for Shell {

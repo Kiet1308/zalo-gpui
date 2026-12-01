@@ -300,6 +300,7 @@ fn quote(buf: &[u8]) -> Result<(String, u64, String, String)> {
 const CONTACT: i64 = 12;
 const GROUP_NOTICE: i64 = 20;
 const CARD: i64 = 21;
+const FILE: i64 = 22;
 const POLL: i64 = 26;
 const DELETED: i64 = 33;
 const RECALLED: i64 = 36;
@@ -354,10 +355,11 @@ fn body_of(kind: i64, content: String, attach: &Value) -> Body {
         let title = str_of(&attach["title"]);
         return Body::Text { text: if title.is_empty() { content } else { title } };
     }
+    // A file may say nothing but its name and where it is, which looks like a link. Here the kind has to decide.
+    let shape_of = |v: &Value| if kind == FILE { "share.file" } else { guess(v).unwrap_or(type_name(kind)) };
     let has_attach = attach.as_object().is_some_and(|a| !a.is_empty());
-    let hint = type_name(kind);
     if has_attach {
-        let shape = guess(attach).unwrap_or(hint);
+        let shape = shape_of(attach);
         let written = object.is_none() && !content.trim().is_empty();
         // Text with a link preview: the text is the message.
         if written && matches!(shape, "chat.recommended" | "webchat") {
@@ -367,12 +369,17 @@ fn body_of(kind: i64, content: String, attach: &Value) -> Body {
         if let (Body::Photo { caption, .. }, true) = (&mut body, written) {
             *caption = content.clone();
         }
+        if let (Body::File { name, .. }, true) = (&mut body, written)
+            && name.is_empty()
+        {
+            *name = content.clone();
+        }
         if !matches!(body, Body::Other { .. }) {
             return body;
         }
     }
     match object {
-        Some(v) => match parse_body(guess(&v).unwrap_or(hint), &v) {
+        Some(v) => match parse_body(shape_of(&v), &v) {
             Body::Other { .. } => Body::unknown(&json!({ "k": kind, "c": v, "a": attach })),
             body => body,
         },
@@ -561,6 +568,12 @@ mod tests {
         assert!(matches!(body_of(0, String::new(), &link), Body::Link { .. }));
         assert_eq!(body_of(38, "đọc https://x/".into(), &link), Body::Text { text: "đọc https://x/".into() });
 
+        // A file that gives little away.
+        let file = json!({"title":"bài.docx","href":"https://x.dlfl.vn/a/b","params":"{\"fileSize\":\"2048\"}"});
+        let want = Body::File { url: "https://x.dlfl.vn/a/b".into(), name: "bài.docx".into(), size: 2048 };
+        assert_eq!(body_of(22, "bài.docx".into(), &file), want);
+        let bare = json!({"href":"https://x.dlfl.vn/a/b"});
+        assert!(matches!(body_of(22, "a.mp3".into(), &bare), Body::File { name, .. } if name == "a.mp3"));
         // Kinds as the phone numbers them.
         assert_eq!(body_of(36, String::new(), &json!({"params":"{}"})), Body::Recalled);
         let rtf = json!({"action":"rtf","title":"đậm","params":"{}"});

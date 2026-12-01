@@ -1,6 +1,9 @@
 use crate::{
+    clipboard::Picture,
+    forward::{Done, Forward},
     images,
     model::{Changed, ChatEvent, Draft, Kept, Model},
+    settings::{self, Settings},
     sidebar::{avatar, direct},
     text,
     theme::{appear, colors, icon},
@@ -21,11 +24,15 @@ use std::{
 };
 use zalo_core::{Body, Cmd, Contact, Kind, Message, REACTIONS, Status, Sticker, Thread};
 
-const EMOJI: [&str; 48] = [
-    "😀", "😁", "😂", "🤣", "😊", "😍", "😘", "😎", "🤔", "😅", "😭", "😡", "😱", "😴", "🥰", "🤗", "🙄", "😏", "😢",
-    "😜", "🤩", "🥳", "😇", "🤯", "👍", "👎", "👌", "🙏", "👏", "💪", "✌️", "🤝", "❤️", "💔", "🔥", "🎉", "🎁", "🌟",
-    "☕", "🍻", "🌹", "🌞", "🌙", "⚽", "🚗", "✅", "❌", "💯",
-];
+/// Faces, hands, hearts, animals and nature, food, things, signs.
+const EMOJI: &str = "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😙 😚 😋 😛 😝 😜 🤪 🤨 🧐 🤓 😎 🤩 🥳 😏 😒 😞 \
+    😔 😟 😕 🙁 😣 😖 😫 😩 🥺 😢 😭 😤 😠 😡 🤬 🤯 😳 🥵 🥶 😱 😨 😰 😥 😓 🤗 🤔 🤭 🤫 🤥 😶 😐 😑 😬 🙄 😯 😦 😮 😲 🥱 😴 🤤 😪 \
+    😵 🤐 🥴 🤢 🤮 🤧 😷 🤒 🤕 🤑 🤠 😈 👿 🤡 💩 👻 💀 👽 🤖 🎃 😺 😸 😹 😻 😼 😽 🙀 😿 😾 \
+    👍 👎 👌 🤏 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ ✋ 🖐️ 👋 ✊ 👊 🤛 🤜 👏 🙌 👐 🤝 🙏 ✍️ 💪 👀 👄 💋 🙋 🤦 🤷 🙅 🙆 💁 🙇 💃 🕺 👫 👨‍👩‍👧 \
+    ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 💯 💢 💥 💫 💦 💨 💬 💤 🔥 ✨ 🌟 ⭐ 🎉 🎊 🎁 🎂 🎈 🏆 🥇 \
+    🐶 🐱 🐭 🐰 🦊 🐻 🐼 🐯 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🐦 🦄 🐝 🦋 🐢 🐍 🐙 🐬 🐳 🌹 🌸 🌷 🌻 🌲 🍀 🌞 🌙 🌈 ☁️ ⛄ ⚡ 🌊 \
+    🍎 🍊 🍌 🍉 🍇 🍓 🍒 🍑 🥭 🍍 🥑 🍔 🍟 🍕 🌭 🍜 🍚 🍣 🍰 🍫 🍭 🍿 ☕ 🍵 🍺 🍻 🥂 🍷 ⚽ 🏀 🎮 🎲 🎵 🎤 🎧 📷 📱 💻 📚 ✏️ 📌 \
+    📎 🔒 🔑 💡 💰 💸 🚗 🛵 ✈️ 🚀 🏠 🏥 🏫 ⏰ 📅 ✅ ❌ ❓ ❗ ⚠️ 🆗 🔔 ♻️ 🇻🇳";
 
 /// From here on a text file is offered, and past the second one Enter turns the text into it.
 /// The server does not announce its own limit, so plain text always stays possible.
@@ -39,6 +46,16 @@ struct Viewer {
     zoom: bool,
     /// Keeps the keyboard away from the composer underneath.
     focus: FocusHandle,
+}
+
+/// The search bar of this conversation.
+struct Finder {
+    query: Entity<InputState>,
+    /// Newest first.
+    ids: Vec<u64>,
+    at: usize,
+    wait: Option<Task<()>>,
+    _sub: Subscription,
 }
 
 enum Attach {
@@ -122,6 +139,8 @@ pub struct Chat {
     menu: Option<(Point<Pixels>, u64, u64)>,
     panel: Option<Panel>,
     viewer: Option<Viewer>,
+    finder: Option<Finder>,
+    forward: Option<(Entity<Forward>, Subscription)>,
     members: Vec<Contact>,
     show_members: bool,
     typing: Option<(String, Task<()>)>,
@@ -221,6 +240,8 @@ impl Chat {
             menu: None,
             panel: None,
             viewer: None,
+            finder: None,
+            forward: None,
             members: vec![],
             show_members: false,
             typing: None,
@@ -264,6 +285,12 @@ impl Chat {
                 self.members = list;
             }
             ChatEvent::Stickers(list) => self.stickers = list,
+            ChatEvent::Found { query, ids } => {
+                if let Some(f) = self.finder.as_mut().filter(|f| *f.query.read(cx).value().trim() == *query) {
+                    (f.ids, f.at) = (ids, 0);
+                    self.show_found(cx);
+                }
+            }
             e => {
                 if matches!(&e, ChatEvent::Message { msg, live: true } if msg.from != self.me(cx)) {
                     self.typing = None;
@@ -281,14 +308,136 @@ impl Chat {
             cx.notify();
             return true;
         }
-        let closed = false
+        let closed = self.forward.take().is_some()
             || self.menu.take().is_some()
+            || self.finder.take().is_some()
             || !std::mem::take(&mut self.suggest).is_empty()
             || self.panel.take().is_some()
             || self.reply.take().is_some()
             || std::mem::take(&mut self.show_members);
         cx.notify();
         closed
+    }
+
+    // ---- search in this conversation ----
+
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = match &self.finder {
+            Some(f) => f.query.clone(),
+            None => {
+                let query = cx.new(|cx| InputState::new(window, cx).placeholder("Tìm trong cuộc trò chuyện"));
+                let sub = cx.subscribe(&query, |this, _, e: &InputEvent, cx| match e {
+                    InputEvent::Change => this.find(cx),
+                    InputEvent::PressEnter { shift, .. } => this.next_found(if *shift { -1 } else { 1 }, cx),
+                    _ => {}
+                });
+                self.finder = Some(Finder { query: query.clone(), ids: vec![], at: 0, wait: None, _sub: sub });
+                query
+            }
+        };
+        query.update(cx, |q, cx| {
+            q.focus(window, cx);
+            let end = q.value().len();
+            q.set_selected_range(0..end, cx);
+        });
+        cx.notify();
+    }
+
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let t = self.thread;
+        let Some(f) = &mut self.finder else { return };
+        f.ids.clear();
+        let query = f.query.read(cx).value().trim().to_owned();
+        f.wait = (!query.is_empty()).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_millis(200)).await;
+                this.update(cx, |this, cx| this.cmd(Cmd::Find(t, query), cx)).ok();
+            })
+        });
+        cx.notify();
+    }
+
+    /// Positive goes back in time.
+    fn next_found(&mut self, by: isize, cx: &mut Context<Self>) {
+        if let Some(f) = self.finder.as_mut().filter(|f| !f.ids.is_empty()) {
+            f.at = (f.at as isize + by).rem_euclid(f.ids.len() as isize) as usize;
+            self.show_found(cx);
+        }
+    }
+
+    fn show_found(&self, cx: &mut Context<Self>) {
+        if let Some(id) = self.finder.as_ref().and_then(|f| f.ids.get(f.at)) {
+            self.cmd(Cmd::Jump(self.thread, *id), cx);
+        }
+        cx.notify();
+    }
+
+    fn find_bar(&self, f: &Finder, cx: &mut Context<Self>) -> AnyElement {
+        let c = colors(cx);
+        let empty = f.query.read(cx).value().trim().is_empty();
+        let count = match f.ids.len() {
+            _ if empty => String::new(),
+            0 => "Không có".into(),
+            n => format!("{}/{n}", f.at + 1),
+        };
+        div()
+            .flex_none()
+            .px_4()
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(c.panel)
+            .border_b_1()
+            .border_color(c.border)
+            .child(icon("search", 15., c.muted))
+            .child(div().flex_1().min_w_0().text_size(px(13.)).child(Input::new(&f.query)))
+            .child(div().flex_none().text_size(px(12.)).text_color(c.muted).child(count))
+            .child(self.button("find-older", "up", false, cx, |this, _, _, cx| this.next_found(1, cx)))
+            .child(self.button("find-newer", "below", false, cx, |this, _, _, cx| this.next_found(-1, cx)))
+            .child(self.button("find-close", "close", false, cx, |this, _, window, cx| {
+                this.finder = None;
+                this.focus(window, cx);
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    // ---- forward, copy ----
+
+    fn open_forward(&mut self, m: &Message, window: &mut Window, cx: &mut Context<Self>) {
+        let (from, id, model) = (self.thread, m.id, self.model.clone());
+        let what = m.body.preview();
+        let picker = cx.new(|cx| Forward::new(model, what, window, cx));
+        let sub = cx.subscribe_in(&picker, window, move |this, _, e: &Done, window, cx| {
+            if let Done::Send(to) = e {
+                this.cmd(Cmd::Forward { from, id, to: to.clone() }, cx);
+            }
+            this.forward = None;
+            this.focus(window, cx);
+            cx.notify();
+        });
+        self.forward = Some((picker, sub));
+        cx.notify();
+    }
+
+    fn copy_photo(&self, url: String, cx: &mut Context<Self>) {
+        let rx = self.model.read(cx).engine.fetch(url);
+        cx.spawn(async move |this, cx| {
+            let picture = match rx.await {
+                Ok(Some(bytes)) => cx.background_spawn(async move { Picture::decode(&bytes) }).await,
+                _ => None,
+            };
+            this.update(cx, |this, cx| {
+                #[cfg(windows)]
+                let done = picture.is_some_and(|p| p.copy());
+                #[cfg(not(windows))]
+                let done = picture.is_none() && false;
+                this.complain(if done { "Đã sao chép ảnh" } else { "Không sao chép được ảnh" }.into(), cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn find_mention(&mut self, cx: &mut Context<Self>) {
@@ -624,6 +773,12 @@ impl Chat {
                         d.child(div().truncate().text_size(px(12.)).text_color(c.muted).child(sub))
                     }),
             )
+            .child(self.button("find", "search", self.finder.is_some(), cx, |this, _, window, cx| {
+                if this.finder.take().is_none() {
+                    this.open_find(window, cx);
+                }
+                cx.notify();
+            }))
             .when(group, |d| {
                 d.child(self.button("members", "people", self.show_members, cx, |this, _, _, cx| {
                     this.show_members = !this.show_members;
@@ -679,6 +834,22 @@ impl Chat {
         if let Some(text) = copy {
             entries.push(self.entry("copy", "Sao chép", cx, move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            }));
+        }
+        if let Body::Photo { url, thumb, .. } = &m.body {
+            let url = if url.is_empty() { thumb.clone() } else { url.clone() };
+            let source = url.clone();
+            entries
+                .push(self.entry("copy", "Sao chép ảnh", cx, move |this, _, cx| this.copy_photo(source.clone(), cx)));
+            entries.push(self.entry("down", "Lưu ảnh", cx, move |this, _, cx| {
+                let name = text::photo_name(&url, zalo_core::now_ms());
+                this.model.update(cx, |m, cx| m.open_file(&url, &name, false, cx));
+            }));
+        }
+        if known && alive && !matches!(m.body, Body::Other { .. }) {
+            let source = m.clone();
+            entries.push(self.entry("forward-msg", "Chuyển tiếp", cx, move |this, window, cx| {
+                this.open_forward(&source, window, cx);
             }));
         }
         if failed {
@@ -1001,9 +1172,10 @@ impl Chat {
 
     fn emoji_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
-        let cells = EMOJI.iter().enumerate().map(|(i, e)| {
+        let cell = |id: (&'static str, usize), e: String, cx: &mut Context<Self>| {
+            let insert = e.clone();
             div()
-                .id(("emoji", i))
+                .id(id)
                 .size(px(36.))
                 .flex()
                 .items_center()
@@ -1014,13 +1186,30 @@ impl Chat {
                 .hover(|s| s.bg(c.hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.input.update(cx, |i, cx| {
-                        i.insert(*e, window, cx);
+                        i.insert(insert.clone(), window, cx);
                         i.focus(window, cx);
                     });
+                    settings::used_emoji(&insert, cx);
                 }))
-                .child(*e)
-        });
-        appear("emoji-in", div().flex().flex_wrap().children(cells)).into_any_element()
+                .child(e)
+        };
+        let recent = cx.global::<Settings>().emoji.clone();
+        let recent: Vec<_> = recent.into_iter().enumerate().map(|(i, e)| cell(("recent", i), e, cx)).collect();
+        let all = EMOJI.split_whitespace().enumerate();
+        let all: Vec<_> = all.map(|(i, e)| cell(("emoji", i), e.to_owned(), cx)).collect();
+        let line = !recent.is_empty();
+        let panel = div()
+            .id("emoji-panel")
+            .max_h(px(236.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when(line, |d| {
+                d.child(div().flex().flex_wrap().pb_1().border_b_1().border_color(c.border).children(recent))
+            })
+            .child(div().flex().flex_wrap().children(all));
+        appear("emoji-in", panel).into_any_element()
     }
 
     fn sticker_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1258,6 +1447,12 @@ impl Render for Chat {
         let c = colors(cx);
         let viewer = self.viewer.as_ref().map(|v| self.viewer(v, window, cx));
         let menu = self.menu(cx);
+        let finder = self.finder.as_ref().map(|f| self.find_bar(f, cx));
+        let forward = self.forward.as_ref().map(|f| {
+            let view = window.viewport_size();
+            let cover = div().w(view.width).h(view.height).child(f.0.clone());
+            deferred(anchored().position(Point::default()).child(cover)).with_priority(2)
+        });
         div()
             .size_full()
             .relative()
@@ -1277,6 +1472,7 @@ impl Render for Chat {
                         this.focus(window, cx);
                     }))
                     .child(self.header(window, cx))
+                    .children(finder)
                     .child(
                         div()
                             .flex_1()
@@ -1307,5 +1503,6 @@ impl Render for Chat {
             .when(self.show_members, |d| d.child(self.members_panel(window, cx)))
             .children(menu)
             .children(viewer)
+            .children(forward)
     }
 }

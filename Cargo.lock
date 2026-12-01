@@ -7007,6 +7007,7 @@ dependencies = [
  "aes-gcm",
  "async-channel",
  "base64 0.22.1",
+ "bytes",
  "cbc",
  "cookie_store",
  "flate2",

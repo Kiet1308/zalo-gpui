@@ -82,6 +82,13 @@ pub enum Cmd {
         open: bool,
     },
     CancelDownload(String),
+    /// Searches one conversation.
+    Find(Thread, String),
+    Forward {
+        from: Thread,
+        id: u64,
+        to: Vec<Thread>,
+    },
     Reconnect,
     Logout,
 }
@@ -196,6 +203,12 @@ pub enum Event {
         path: PathBuf,
         open: bool,
     },
+    /// Messages of one conversation that match, newest first.
+    Found {
+        thread: Thread,
+        query: String,
+        ids: Vec<u64>,
+    },
     /// Earlier downloads.
     Saved(Vec<(String, PathBuf)>),
     Net(Net),
@@ -286,7 +299,7 @@ async fn run(
         .referer(false)
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(4)
+        .pool_max_idle_per_host(6)
         .pool_idle_timeout(Duration::from_secs(90))
         .redirect(reqwest::redirect::Policy::custom(|a| {
             if a.previous().len() < 4 && media_allowed(a.url()) { a.follow() } else { a.stop() }
@@ -370,6 +383,12 @@ fn media_allowed(url: &url::Url) -> bool {
         && url.host_str().is_some_and(|h| {
             is_zalo_host(h) || cdn.iter().any(|d| h.strip_suffix(d).is_some_and(|p| p.is_empty() || p.ends_with('.')))
         })
+}
+
+/// What a photo will be once it is here.
+fn photo_ext(url: &str) -> &'static str {
+    let path = url.split(['?', '#']).next().unwrap_or_default().to_lowercase();
+    ["png", "gif", "webp"].into_iter().find(|e| path.ends_with(&format!(".{e}"))).unwrap_or("jpg")
 }
 
 /// Most photos come as JPEG XL, which nothing here decodes. The servers keep a JPEG under the matching name.
@@ -679,6 +698,7 @@ impl Ctx {
         }
         let acc = client.sign_in().await?;
         let uid = acc.uid;
+        let cloud = acc.cloud;
         let api = Api { client, acc: Arc::new(acc) };
         let me = api.me().await.unwrap_or_default();
         let me = Contact { id: uid, ..me };
@@ -687,6 +707,8 @@ impl Ctx {
             self.store.wipe()?;
         }
         self.store.set("uid", &uid.to_string())?;
+        self.store.set("cloud", &cloud.to_string())?;
+        self.add_cloud()?;
         self.store.set("me", &serde_json::json!({ "id": uid, "name": me.name, "avatar": me.avatar }).to_string())?;
         vault::save(&self.session_path(), &Session { imei: session.imei.clone(), cookies: api.client.jar.export()? })?;
         self.me.set(uid);
@@ -705,6 +727,17 @@ impl Ctx {
         now_ms().saturating_sub(at) < age.as_millis() as u64
     }
 
+    /// The conversation with oneself is not among the friends, but can be found and written to like one.
+    fn add_cloud(&self) -> Result<()> {
+        match self.store.get("cloud").and_then(|s| s.parse().ok()) {
+            Some(id) if id != 0 => {
+                let name = "Cloud của tôi".to_owned();
+                self.store.put_contact(Kind::User, &Contact { id, name, is_friend: true, ..Default::default() })
+            }
+            _ => Ok(()),
+        }
+    }
+
     async fn sync_people(&self) -> Result<()> {
         // Closing and reopening the window signs in again; the lists do not change that fast.
         if self.fresh("people_at", Duration::from_secs(3600)) {
@@ -712,6 +745,7 @@ impl Ctx {
         }
         let api = self.need_api()?;
         self.store.set_contacts(Kind::User, &api.friends().await?)?;
+        self.add_cloud()?;
         self.show_lists();
         let ids = api.group_ids().await?;
         let mut groups = Vec::with_capacity(ids.len());
@@ -1380,6 +1414,12 @@ impl Ctx {
                 self.downloads.borrow_mut().remove(&url);
                 Ok(())
             }
+            Cmd::Find(thread, query) => {
+                let ids = self.store.search_in(thread, &query, 500)?;
+                self.emit(Event::Found { thread, query, ids });
+                Ok(())
+            }
+            Cmd::Forward { from, id, to } => self.forward(from, id, to).await,
             Cmd::Reconnect => {
                 self.reconnect.notify_one();
                 Ok(())
@@ -1539,6 +1579,71 @@ impl Ctx {
             }
             _ => Err(Error::Other("Không gửi lại được loại tin này".into())),
         }
+    }
+
+    /// Sends what a message holds to other conversations, as if it were new.
+    async fn forward(&self, from: Thread, id: u64, to: Vec<Thread>) -> Result<()> {
+        let Some(m) = self.store.msg(from, id)? else { return Ok(()) };
+        let text = match &m.body {
+            Body::Text { text } => Some(text.clone()),
+            Body::Link { url, .. } => Some(url.clone()),
+            Body::Location { lat, lng, .. } => Some(format!("https://www.google.com/maps?q={lat},{lng}")),
+            Body::Photo { caption, .. } if !caption.is_empty() => Some(caption.clone()),
+            _ => None,
+        };
+        let file = match &m.body {
+            Body::Photo { url, thumb, .. } => {
+                let url = if url.is_empty() { thumb } else { url };
+                Some((url, format!("anh-{id}.{}", photo_ext(url))))
+            }
+            Body::Video { url, .. } => Some((url, format!("video-{id}.mp4"))),
+            Body::Voice { url } => Some((url, format!("thoai-{id}.m4a"))),
+            Body::File { url, name, .. } => Some((url, name.clone())),
+            _ => None,
+        };
+        let path = match file {
+            Some((url, name)) => Some(self.local_copy(url, &name).await?),
+            None => None,
+        };
+        // One that fails says so in its own conversation and must not hold back the others.
+        let mut failed = None;
+        for t in to.iter().copied() {
+            let mut results = vec![];
+            if let Some(path) = &path {
+                results.push(self.send_files(t, vec![path.clone()]).await);
+            }
+            if let Some(text) = &text {
+                results.push(self.send_text(t, text.clone(), None, vec![]).await);
+            }
+            if let Body::Sticker { id, cate, kind } = m.body {
+                let url = self.store.sticker(id).unwrap_or_default();
+                results.push(self.send_sticker(t, Sticker { id, cate, kind, url }).await);
+            }
+            failed = results.into_iter().find_map(Result::err).or(failed);
+        }
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        self.emit(Event::Notice(match to.len() {
+            1 => "Đã chuyển tiếp".into(),
+            n => format!("Đã chuyển tiếp tới {n} nơi"),
+        }));
+        Ok(())
+    }
+
+    /// A file on disk with what a message links to, for sending it again.
+    async fn local_copy(&self, url: &str, name: &str) -> Result<PathBuf> {
+        if let Some(path) = self.store.own_file(url).filter(|p| p.is_file()) {
+            return Ok(path);
+        }
+        let saved = self.store.get(&format!("saved:{url}")).map(PathBuf::from);
+        if let Some(path) = saved.filter(|p| p.is_file()) {
+            return Ok(path);
+        }
+        let source = url::Url::parse(&as_jpeg(url)).ok().filter(media_allowed);
+        let source = source.ok_or_else(|| Error::Other("Tệp nằm ngoài máy chủ Zalo".into()))?;
+        let dir = std::env::temp_dir().join("zalo-gpui").join(format!("fw-{}", self.next_cli()));
+        download::save(&self.media, source, &dir, name, |_, _| {}).await
     }
 
     async fn send_sticker(&self, t: Thread, s: Sticker) -> Result<()> {

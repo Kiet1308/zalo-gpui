@@ -515,6 +515,12 @@ impl Sidebar {
             .text_size(px(12.5))
             .child(div().flex().flex_col().gap_1().child("Giao diện").child(div().flex().gap_1().children(themes)))
             .map(|d| self.autostart_row(d, cx))
+            .child(switch("sound", "Âm báo tin mới", !cx.global::<Settings>().quiet, &c).on_click(cx.listener(
+                |_, _, _, cx| {
+                    settings::set_quiet(!cx.global::<Settings>().quiet, cx);
+                    cx.notify();
+                },
+            )))
             .child(
                 div()
                     .id("sync")
@@ -551,32 +557,12 @@ impl Sidebar {
     fn autostart_row(&self, d: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
         let c = colors(cx);
         let on = crate::tray::autostart();
-        d.child(
-            div()
-                .id("autostart")
-                .flex()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !crate::tray::set_autostart(!on) {
-                        this.model.update(cx, |m, cx| m.notify_user("Không đổi được cài đặt khởi động", cx));
-                    }
-                    cx.notify();
-                }))
-                .child("Khởi động cùng Windows")
-                .child(
-                    div()
-                        .w(px(34.))
-                        .h(px(20.))
-                        .p(px(2.))
-                        .rounded_full()
-                        .flex()
-                        .when(on, |d| d.justify_end().bg(c.accent))
-                        .when(!on, |d| d.bg(c.border))
-                        .child(div().size(px(16.)).rounded_full().bg(gpui::white())),
-                ),
-        )
+        d.child(switch("autostart", "Khởi động cùng Windows", on, &c).on_click(cx.listener(move |this, _, _, cx| {
+            if !crate::tray::set_autostart(!on) {
+                this.model.update(cx, |m, cx| m.notify_user("Không đổi được cài đặt khởi động", cx));
+            }
+            cx.notify();
+        })))
     }
 
     #[cfg(not(windows))]
@@ -607,6 +593,20 @@ impl Sidebar {
             }))
             .child(icon(name, 22., c.rail_text))
     }
+}
+
+/// A setting that is on or off.
+fn switch(id: &'static str, label: &'static str, on: bool, c: &Colors) -> gpui::Stateful<gpui::Div> {
+    let knob = div()
+        .w(px(34.))
+        .h(px(20.))
+        .p(px(2.))
+        .rounded_full()
+        .flex()
+        .when(on, |d| d.justify_end().bg(c.accent))
+        .when(!on, |d| d.bg(c.border))
+        .child(div().size(px(16.)).rounded_full().bg(gpui::white()));
+    div().id(id).flex().items_center().justify_between().cursor_pointer().child(label).child(knob)
 }
 
 struct View {
