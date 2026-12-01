@@ -510,31 +510,34 @@ impl Timeline {
                 }),
             );
 
-        let actions = (id != 0 && self.hovered == Some(id) && !matches!(m.body, Body::Recalled)).then(|| {
-            let button = |tag: &'static str, name: &'static str| {
+        // Without a server id, as on our own older messages from the phone, there is nothing to act on.
+        let actions =
+            (id != 0 && id != cli && self.hovered == Some(id) && !matches!(m.body, Body::Recalled)).then(|| {
+                let button = |tag: &'static str, name: &'static str| {
+                    div()
+                        .id((tag, ix))
+                        .size(px(28.))
+                        .rounded_full()
+                        .bg(c.panel)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c.hover))
+                        .child(icon(name, 15., c.muted))
+                };
                 div()
-                    .id((tag, ix))
-                    .size(px(28.))
-                    .rounded_full()
-                    .bg(c.panel)
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c.hover))
-                    .child(icon(name, 15., c.muted))
-            };
-            div()
-                .flex()
-                .items_center()
-                .gap_1()
-                .child(
-                    button("reply", "reply").on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Reply { id, cli }))),
-                )
-                .child(button("react", "smile").on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
-                    cx.emit(Ask::Menu { at: e.position(), id, cli });
-                })))
-        });
+                    .gap_1()
+                    .child(
+                        button("reply", "reply")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::Reply { id, cli }))),
+                    )
+                    .child(button("react", "smile").on_click(cx.listener(move |_, e: &ClickEvent, _, cx| {
+                        cx.emit(Ask::Menu { at: e.position(), id, cli });
+                    })))
+            });
 
         div()
             .w_full()

@@ -333,7 +333,12 @@ fn body_of(kind: i64, content: String, attach: &Value) -> Body {
     }
     match object {
         Some(v) => match parse_body(guess(&v).unwrap_or(hint), &v) {
-            Body::Other { .. } => Body::unknown(&json!({ "k": kind, "c": v, "a": attach })),
+            Body::Other { .. } => match Body::unknown(&json!({ "k": kind, "c": v, "a": attach })) {
+                Body::Other { raw, .. } if v["users"].is_array() => {
+                    Body::Other { label: "Nhóm có thay đổi thành viên".into(), raw }
+                }
+                body => body,
+            },
             body => body,
         },
         None if !content.trim().is_empty() => Body::Text { text: content },

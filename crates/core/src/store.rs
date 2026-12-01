@@ -59,6 +59,13 @@ impl Store {
              PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=4194304;",
         )?;
         db.execute_batch(SCHEMA)?;
+        // The phone does not know the server id of our own messages, so its copy is stored under the client id.
+        // Where the real one is here as well, that copy is a duplicate.
+        db.execute(
+            "DELETE FROM msg WHERE id = cli AND id > 0 AND EXISTS (SELECT 1 FROM msg o WHERE o.kind = msg.kind
+             AND o.conv = msg.conv AND o.cli = msg.cli AND o.sender = msg.sender AND o.id > 0 AND o.id != o.cli)",
+            [],
+        )?;
         // A send cut off by exit can no longer complete.
         db.execute("UPDATE msg SET status = 4 WHERE status = 0", [])?;
         Ok(Self(db))
@@ -214,6 +221,9 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
+        if m.cli_id > 0 && self.merge_copy(t, m)? {
+            return Ok(false);
+        }
         let n = self.0.prepare_cached("INSERT OR IGNORE INTO msg VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")?.execute(
             params![
                 t.kind as u8,
@@ -244,6 +254,28 @@ impl Store {
             }
         }
         Ok(n > 0)
+    }
+
+    /// Whether this message is already here under its other id: the server's, or the client's when the phone
+    /// did not know the server's. The stored row ends up with the server's.
+    fn merge_copy(&self, t: Thread, m: &Message) -> Result<bool> {
+        let same = "kind = ?1 AND conv = ?2 AND cli = ?3 AND sender = ?4 AND id > 0";
+        let key = params![t.kind as u8, t.id as i64, m.cli_id as i64, m.from as i64, m.id as i64];
+        let other: Option<i64> = self
+            .0
+            .prepare_cached(&format!(
+                "SELECT id FROM msg WHERE {same} AND id != ?5 AND (id = cli OR ?5 = cli) LIMIT 1"
+            ))?
+            .query_row(key, |r| r.get(0))
+            .optional()?;
+        if other.is_none() {
+            return Ok(false);
+        }
+        if m.id != m.cli_id {
+            let sql = format!("UPDATE OR IGNORE msg SET id = ?5 WHERE {same} AND id = cli");
+            self.0.prepare_cached(&sql)?.execute(key)?;
+        }
+        Ok(true)
     }
 
     fn touch(&self, t: Thread, m: &Message, unread: bool) -> Result<()> {
@@ -573,6 +605,46 @@ mod tests {
         // A readable one is never overwritten.
         s.put_msg(T, &msg(5, 0, 100, "khác"), false).unwrap();
         assert_eq!(s.msg(T, 5).unwrap().unwrap().body, Body::Text { text: "chào".into() });
+    }
+
+    #[test]
+    fn phone_copy_and_live_copy_are_one_message() {
+        for phone_first in [true, false] {
+            let s = store();
+            let (phone, live) = (msg(777, 777, 100, "x"), msg(9001, 777, 135, "x"));
+            let (a, b) = if phone_first { (&phone, &live) } else { (&live, &phone) };
+            assert!(s.put_msg(T, a, false).unwrap());
+            assert!(!s.put_msg(T, b, false).unwrap(), "phone_first={phone_first}");
+            let page = s.page(T, None, 10).unwrap();
+            assert_eq!((page.len(), page[0].id), (1, 9001));
+            // Saying the same thing again is a new message.
+            assert!(s.put_msg(T, &msg(9002, 778, 200, "x"), false).unwrap());
+            // Someone else may use the same client id.
+            let mut theirs = msg(9003, 777, 210, "y");
+            theirs.from = 5;
+            assert!(s.put_msg(T, &theirs, false).unwrap());
+            assert_eq!(s.page(T, None, 10).unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn duplicates_stored_earlier_are_cleaned_on_open() {
+        let dir = std::env::temp_dir().join(format!("zalo-dups-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.db");
+        let s = Store::open(&path).unwrap();
+        s.put_msg(T, &msg(9001, 777, 100, "x"), false).unwrap();
+        // As the earlier version did.
+        s.0.execute(
+            "INSERT INTO msg SELECT kind, conv, cli, cli, sender, name, ts, type, body, quote, status FROM msg",
+            [],
+        )
+        .unwrap();
+        s.put_msg(T, &msg(555, 555, 90, "only on the phone"), false).unwrap();
+        drop(s);
+        let ids: Vec<u64> = Store::open(&path).unwrap().page(T, None, 10).unwrap().iter().map(|m| m.id).collect();
+        assert_eq!(ids, [555, 9001]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

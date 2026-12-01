@@ -370,7 +370,8 @@ impl Chat {
         };
         let mut entries: Vec<AnyElement> = vec![];
         let t = self.thread;
-        if id != 0 && alive {
+        let known = id != 0 && id != m.cli_id;
+        if known && alive {
             let row = REACTIONS.iter().enumerate().map(|(i, (code, _, emoji))| {
                 div()
                     .id(("react", i))
@@ -405,7 +406,7 @@ impl Chat {
         if failed {
             entries.push(self.entry("undo", "Gửi lại", cx, move |this, _, cx| this.cmd(Cmd::Retry(t, cli), cx)));
             entries.push(self.entry("close", "Xoá", cx, move |this, _, cx| this.cmd(Cmd::Discard(t, cli), cx)));
-        } else if mine && id != 0 && alive {
+        } else if mine && known && alive {
             entries.push(self.entry("undo", "Thu hồi", cx, move |this, _, cx| this.cmd(Cmd::Recall(t, id), cx)));
         }
         if entries.is_empty() {
