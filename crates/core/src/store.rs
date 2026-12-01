@@ -66,6 +66,11 @@ impl Store {
              AND o.conv = msg.conv AND o.cli = msg.cli AND o.sender = msg.sender AND o.id > 0 AND o.id != o.cli)",
             [],
         )?;
+        // An earlier version took the phone's number for a recalled message to mean a sticker.
+        db.execute(
+            "UPDATE msg SET body = ?1 WHERE type = 'chat.sticker' AND body ->> 't' = 'Sticker' AND body ->> 'id' = 0",
+            [serde_json::to_string(&Body::Recalled)?],
+        )?;
         // A send cut off by exit can no longer complete.
         db.execute("UPDATE msg SET status = 4 WHERE status = 0", [])?;
         Ok(Self(db))
@@ -641,9 +646,17 @@ mod tests {
         )
         .unwrap();
         s.put_msg(T, &msg(555, 555, 90, "only on the phone"), false).unwrap();
+        for (id, sticker) in [(600, 0), (601, 22)] {
+            let mut m = msg(id, id + 5, id as i64, "");
+            m.msg_type = "chat.sticker".into();
+            m.body = Body::Sticker { id: sticker, cate: 0, kind: 0 };
+            s.put_msg(T, &m, false).unwrap();
+        }
         drop(s);
-        let ids: Vec<u64> = Store::open(&path).unwrap().page(T, None, 10).unwrap().iter().map(|m| m.id).collect();
-        assert_eq!(ids, [555, 9001]);
+        let page = Store::open(&path).unwrap().page(T, None, 10).unwrap();
+        assert_eq!(page.iter().map(|m| m.id).collect::<Vec<_>>(), [555, 9001, 600, 601]);
+        assert_eq!(page[2].body, Body::Recalled);
+        assert!(matches!(page[3].body, Body::Sticker { id: 22, .. }));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

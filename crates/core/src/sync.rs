@@ -296,24 +296,64 @@ fn quote(buf: &[u8]) -> Result<(String, u64, String, String)> {
     Ok(q)
 }
 
+// Kinds in the phone's own numbering, which differs from the one used inside quotes.
+const CONTACT: i64 = 12;
+const GROUP_NOTICE: i64 = 20;
+const CARD: i64 = 21;
+const POLL: i64 = 26;
+const DELETED: i64 = 33;
+const RECALLED: i64 = 36;
+
 fn type_name(kind: i64) -> &'static str {
     match kind {
-        31 => "chat.voice",
-        32 => "chat.photo",
-        36 => "chat.sticker",
-        37 => "chat.doodle",
-        38 => "chat.recommended",
-        43 => "chat.location.new",
-        44 => "chat.video.msg",
-        46 => "share.file",
-        49 => "chat.gif",
+        2 => "chat.doodle",
+        3 | 4 | 31 => "chat.photo",
+        6 => "chat.voice",
+        10 => "chat.sticker",
+        18 => "chat.location.new",
+        19 | 25 => "chat.video.msg",
+        22 => "share.file",
+        23 => "chat.gif",
         _ => "webchat",
     }
+}
+
+/// One line for kinds that have no view of their own yet.
+fn label(kind: i64, content: &str, attach: &Value) -> Option<String> {
+    let title = ["title", "description"].iter().map(|k| str_of(&attach[*k])).find(|s| !s.is_empty());
+    let name = match kind {
+        CONTACT => "Danh thiếp",
+        CARD => "Thiệp",
+        POLL => "Bình chọn",
+        GROUP_NOTICE => {
+            let written = Some(content.trim()).filter(|c| !c.is_empty() && !c.starts_with('{'));
+            return Some(written.map(str::to_owned).or(title).unwrap_or_else(|| "Nhóm có thay đổi".into()));
+        }
+        _ => return None,
+    };
+    Some(match title {
+        Some(t) => format!("[{name}] {t}"),
+        None => format!("[{name}]"),
+    })
 }
 
 /// Works from what the message contains. The numeric kinds differ between app versions and are only a hint.
 fn body_of(kind: i64, content: String, attach: &Value) -> Body {
     let object = serde_json::from_str::<Value>(&content).ok().filter(Value::is_object);
+    if kind == RECALLED {
+        return Body::Recalled;
+    }
+    if let Some(label) =
+        label(kind, &content, if attach.is_object() { attach } else { object.as_ref().unwrap_or(&Value::Null) })
+    {
+        let raw = json!({ "k": kind, "c": content, "a": attach }).to_string().chars().take(8_000).collect();
+        return Body::Other { label, raw };
+    }
+    // Formatted text carries its plain form as the title.
+    if attach["action"] == "rtf" {
+        let title = str_of(&attach["title"]);
+        return Body::Text { text: if title.is_empty() { content } else { title } };
+    }
     let has_attach = attach.as_object().is_some_and(|a| !a.is_empty());
     let hint = type_name(kind);
     if has_attach {
@@ -333,12 +373,7 @@ fn body_of(kind: i64, content: String, attach: &Value) -> Body {
     }
     match object {
         Some(v) => match parse_body(guess(&v).unwrap_or(hint), &v) {
-            Body::Other { .. } => match Body::unknown(&json!({ "k": kind, "c": v, "a": attach })) {
-                Body::Other { raw, .. } if v["users"].is_array() => {
-                    Body::Other { label: "Nhóm có thay đổi thành viên".into(), raw }
-                }
-                body => body,
-            },
+            Body::Other { .. } => Body::unknown(&json!({ "k": kind, "c": v, "a": attach })),
             body => body,
         },
         None if !content.trim().is_empty() => Body::Text { text: content },
@@ -393,7 +428,7 @@ fn name_of(body: &Body, hint: &'static str) -> &'static str {
 pub fn to_message(r: Raw, me: u64, ids: &HashMap<String, u64>, names: &HashMap<u64, String>) -> Option<Message> {
     let id = if r.id != 0 { r.id } else { r.cli };
     let from = *ids.get(&r.sender)?;
-    if id == 0 || r.ts == 0 {
+    if id == 0 || r.ts == 0 || r.kind == DELETED {
         return None;
     }
     let msg_type = type_name(r.kind);
@@ -500,7 +535,7 @@ mod tests {
     #[test]
     fn bodies_come_from_structure_not_kind() {
         let text = |kind, s: &str| body_of(kind, s.into(), &Value::Null);
-        for kind in [0, 1, 2, 20, 999] {
+        for kind in [0, 1, 7, 999] {
             assert_eq!(text(kind, "chào"), Body::Text { text: "chào".into() });
         }
         // Text that merely looks like data stays text.
@@ -525,6 +560,17 @@ mod tests {
         let link = json!({"href":"https://x/","title":"X"});
         assert!(matches!(body_of(0, String::new(), &link), Body::Link { .. }));
         assert_eq!(body_of(38, "đọc https://x/".into(), &link), Body::Text { text: "đọc https://x/".into() });
+
+        // Kinds as the phone numbers them.
+        assert_eq!(body_of(36, String::new(), &json!({"params":"{}"})), Body::Recalled);
+        let rtf = json!({"action":"rtf","title":"đậm","params":"{}"});
+        assert_eq!(body_of(0, String::new(), &rtf), Body::Text { text: "đậm".into() });
+        let is = |b: Body, want: &str| assert_eq!(b.preview(), want);
+        is(body_of(12, String::new(), &json!({"title":"An"})), "[Danh thiếp] An");
+        is(body_of(26, String::new(), &json!({})), "[Bình chọn]");
+        is(body_of(20, r#"{"users":[1]}"#.into(), &Value::Null), "Nhóm có thay đổi");
+        is(body_of(20, "An đã vào nhóm".into(), &Value::Null), "An đã vào nhóm");
+        assert!(matches!(body_of(10, String::new(), &sticker), Body::Sticker { id: 22, .. }));
 
         // Unknown data keeps its original for later.
         match body_of(77, r#"{"zz":1}"#.into(), &Value::Null) {
