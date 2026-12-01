@@ -10,6 +10,7 @@ use crate::{
     settings::{self, Settings},
     shell::BAR,
     sidebar::avatar,
+    stickers::{self, Pick, StickerPanel},
     text,
     theme::{appear, colors, icon, pt},
     timeline::{Ask, Timeline},
@@ -28,9 +29,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use zalo_core::{
-    Body, Cmd, Contact, Kind, Message, REACTIONS, Status, Sticker, Thread, reaction_emoji, video::is_video,
-};
+use zalo_core::{Body, Cmd, Contact, Kind, Message, REACTIONS, Status, Thread, reaction_emoji, video::is_video};
 
 /// Faces, hands, hearts, animals and nature, food, things, signs.
 const EMOJI: &str = "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😙 😚 😋 😛 😝 😜 🤪 🤨 🧐 🤓 😎 🤩 🥳 😏 😒 😞 \
@@ -178,8 +177,7 @@ pub struct Chat {
     pub thread: Thread,
     pub timeline: Entity<Timeline>,
     pub input: Entity<TextareaState>,
-    sticker_query: Entity<InputState>,
-    stickers: Vec<Sticker>,
+    stickers: Option<(Entity<StickerPanel>, Subscription)>,
     files: Vec<Attach>,
     /// Enter was pressed while a picture was still being converted.
     send_when_ready: bool,
@@ -213,7 +211,7 @@ pub struct Chat {
     suggest_at: usize,
     /// The suggestion that Enter takes.
     pick: usize,
-    _subs: [Subscription; 4],
+    _subs: [Subscription; 3],
 }
 
 impl Chat {
@@ -230,8 +228,6 @@ impl Chat {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let sticker_query = cx.new(|cx| InputState::new(window, cx).placeholder("Tìm nhãn dán, ví dụ: vui, chào"));
-
         let timeline = cx.new(|cx| Timeline::new(model.clone(), thread, cx));
         let subs = [
             cx.subscribe_in(&timeline, window, |this, _, e, window, cx| {
@@ -279,14 +275,6 @@ impl Chat {
                 InputEvent::Change => this.typed(cx),
                 _ => {}
             }),
-            cx.subscribe(&sticker_query, |this, input, e: &InputEvent, cx| {
-                if matches!(e, InputEvent::PressEnter { .. }) {
-                    let q = input.read(cx).value().trim().to_owned();
-                    if !q.is_empty() {
-                        this.model.read(cx).send(Cmd::Stickers(q));
-                    }
-                }
-            }),
         ];
         if thread.kind == Kind::Group {
             model.read(cx).send(Cmd::Members(thread.id));
@@ -309,8 +297,7 @@ impl Chat {
             thread,
             timeline,
             input,
-            sticker_query,
-            stickers: vec![],
+            stickers: None,
             files,
             send_when_ready: false,
             plain: false,
@@ -408,7 +395,6 @@ impl Chat {
                 }
                 self.members = list;
             }
-            ChatEvent::Stickers(list) => self.stickers = list,
             ChatEvent::Media { what, msgs, end } => {
                 if let Some((panel, _)) = &self.media {
                     panel.update(cx, |p, cx| p.add(what, msgs, end, cx));
@@ -1418,10 +1404,10 @@ impl Chat {
         let ready = !self.files.is_empty() || !value.trim().is_empty();
         let length = text::length(&value);
         let toggle = |p: Panel| {
-            move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            move |this: &mut Self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
                 this.panel = if this.panel == Some(p) { None } else { Some(p) };
-                if this.panel == Some(Panel::Stickers) && this.stickers.is_empty() {
-                    this.cmd(Cmd::Stickers("xin chào".into()), cx);
+                if this.panel == Some(Panel::Stickers) {
+                    this.open_stickers(window, cx);
                 }
                 cx.notify();
             }
@@ -1468,7 +1454,10 @@ impl Chat {
             .when(length >= OFFER, |d| d.child(self.long_text_bar(length, cx)))
             .when(!self.suggest.is_empty(), |d| d.child(self.mention_panel(cx)))
             .when(panel == Some(Panel::Emoji), |d| d.child(self.emoji_panel(cx)))
-            .when(panel == Some(Panel::Stickers), |d| d.child(self.sticker_panel(window, cx)))
+            .children(self.stickers.as_ref().filter(|_| panel == Some(Panel::Stickers)).map(|s| {
+                let style = StyleRefinement::default().w_full().h(stickers::HEIGHT);
+                s.0.clone().cached(style)
+            }))
             .child(match &self.recording {
                 Some(r) => self.recording_bar(r, cx),
                 None => div()
@@ -1767,49 +1756,22 @@ impl Chat {
         appear("emoji-in", panel).into_any_element()
     }
 
-    fn sticker_panel(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let c = colors(cx);
-        let cells: Vec<_> = self
-            .stickers
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                let pic = images::get(&s.url, 72., window, cx);
-                let s = s.clone();
-                div()
-                    .id(("stk", i))
-                    .size(px(78.))
-                    .p_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(c.hover))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.cmd(Cmd::SendSticker(this.thread, s.clone()), cx);
-                        this.panel = None;
-                        this.timeline.update(cx, |t, cx| t.follow_end(cx));
-                        this.focus(window, cx);
-                        cx.notify();
-                    }))
-                    .when_some(pic, |d, p| d.child(img(p).size_full().object_fit(ObjectFit::Contain)))
-            })
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .h(px(32.))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .bg(c.bg)
-                    .text_size(pt(13.))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.sticker_query))),
-            )
-            .child(div().id("stk-grid").h(px(180.)).overflow_y_scroll().flex().flex_wrap().children(cells))
-            .into_any_element()
+    fn open_stickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stickers.is_none() {
+            let model = self.model.clone();
+            let view = cx.new(|cx| StickerPanel::new(model, window, cx));
+            let sub = cx.subscribe_in(&view, window, |this, _, Pick(s): &Pick, window, cx| {
+                this.cmd(Cmd::SendSticker(this.thread, s.clone()), cx);
+                this.panel = None;
+                this.timeline.update(cx, |t, cx| t.follow_end(cx));
+                this.focus(window, cx);
+                cx.notify();
+            });
+            self.stickers = Some((view, sub));
+        }
+        if let Some((view, _)) = &self.stickers {
+            view.update(cx, |v, cx| v.focus(window, cx));
+        }
     }
 
     fn close_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {

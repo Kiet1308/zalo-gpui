@@ -206,7 +206,7 @@ pub struct Message {
     pub reacts: Vec<(u64, String)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sticker {
     pub id: u64,
     pub cate: u64,

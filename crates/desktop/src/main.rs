@@ -24,6 +24,7 @@ mod popup;
 mod settings;
 mod shell;
 mod sidebar;
+mod stickers;
 mod text;
 mod theme;
 mod timeline;

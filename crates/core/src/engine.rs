@@ -7,7 +7,9 @@ use crate::{
     http::{Client, USER_AGENT, is_zalo_host},
     id_of, int_of,
     login::{QrEnd, QrEvent},
-    now_ms, parse_message,
+    now_ms,
+    packs::{self, Pack},
+    parse_message,
     socket::{self, Frame, Reader, Writer},
     store::{Flag, Store},
     str_of, sync, unwrap_json,
@@ -78,7 +80,10 @@ pub enum Cmd {
     SetPin(String, Option<Thread>),
     Search(String),
     Stickers(String),
-    StickerUrl(u64),
+    /// All sticker packs.
+    Packs,
+    /// What is in one; 0 for what was used last.
+    Pack(u64),
     Fetch(String, oneshot::Sender<Option<Vec<u8>>>),
     /// The cached copy turned out to be useless.
     Forget(String),
@@ -225,8 +230,10 @@ pub enum Event {
         query: String,
         hits: Vec<(Thread, Message)>,
     },
-    Stickers(Vec<Sticker>),
-    StickerUrl(u64, String),
+    /// What a search found.
+    Stickers(String, Vec<Sticker>),
+    Packs(Vec<Pack>),
+    Pack(u64, Vec<Sticker>),
     /// Bytes of a download or an upload, by the url in its message. `total` is 0 while unknown.
     Transfer {
         url: String,
@@ -438,7 +445,7 @@ async fn run(
             cmd => {
                 let cx = cx.clone();
                 // Nobody asked for these, so nobody is told.
-                let silent = matches!(cmd, Cmd::Open(_) | Cmd::Members(_) | Cmd::StickerUrl(_) | Cmd::Seen(_));
+                let silent = matches!(cmd, Cmd::Open(_) | Cmd::Members(_) | Cmd::Seen(_));
                 spawn_local(async move {
                     if let Err(e) = cx.handle(cmd).await {
                         quiet(&e);
@@ -1610,18 +1617,8 @@ impl Ctx {
                 Ok(())
             }
             Cmd::Stickers(keyword) => self.stickers(keyword).await,
-            Cmd::StickerUrl(id) => {
-                let url = match self.store.sticker(id) {
-                    Some(u) => u,
-                    None => {
-                        let s = self.need_api()?.sticker(id).await?;
-                        self.store.put_sticker(id, &s.url)?;
-                        s.url
-                    }
-                };
-                self.emit(Event::StickerUrl(id, url));
-                Ok(())
-            }
+            Cmd::Packs => self.packs().await,
+            Cmd::Pack(id) => self.pack(id).await,
             Cmd::Fetch(url, tx) => {
                 let _ = tx.send(self.fetch(&url).await);
                 Ok(())
@@ -1929,7 +1926,7 @@ impl Ctx {
             Body::Sticker { id, cate, kind } => {
                 self.store.discard(t, cli)?;
                 self.emit(Event::Discarded { thread: t, cli });
-                let url = self.store.sticker(id).unwrap_or_default();
+                let url = packs::picture(id);
                 self.send_sticker(t, Sticker { id, cate, kind, url }).await
             }
             Body::Voice { url, ms } => {
@@ -2002,7 +1999,7 @@ impl Ctx {
                 results.push(self.forward_video(t, url, thumb, (*w, *h), *secs).await);
             }
             if let Body::Sticker { id, cate, kind } = m.body {
-                let url = self.store.sticker(id).unwrap_or_default();
+                let url = packs::picture(id);
                 results.push(self.send_sticker(t, Sticker { id, cate, kind, url }).await);
             }
             failed = results.into_iter().find_map(Result::err).or(failed);
@@ -2200,12 +2197,21 @@ impl Ctx {
     }
 
     async fn send_sticker(&self, t: Thread, s: Sticker) -> Result<()> {
+        let mut used: Vec<Sticker> = self.stored("stickers_used").unwrap_or_default();
+        used.retain(|u| u.id != s.id);
+        used.insert(0, s.clone());
+        used.truncate(40);
+        self.store.set("stickers_used", &serde_json::to_string(&used)?)?;
+        self.emit(Event::Pack(0, used));
         let body = Body::Sticker { id: s.id, cate: s.cate, kind: s.kind };
         let cli = self.pending(t, body, "chat.sticker", None)?;
-        let res = match self.api_soon().await {
-            Ok(api) => api.send_sticker(t, cli, &s).await,
-            Err(e) => Err(e),
-        };
+        let res = async {
+            let api = self.api_soon().await?;
+            // The shop does not say what kind it is.
+            let s = if s.kind == 0 { api.sticker(s.id).await? } else { s };
+            api.send_sticker(t, cli, &s).await
+        }
+        .await;
         self.settle(t, cli, res)
     }
 
@@ -2383,12 +2389,105 @@ impl Ctx {
     }
 
     async fn stickers(&self, keyword: String) -> Result<()> {
-        let api = self.need_api()?;
-        let ids = api.sticker_search(&keyword).await?;
-        let found = futures_util::future::join_all(ids.iter().take(24).map(|id| api.sticker(*id))).await;
-        let list: Vec<_> = found.into_iter().flatten().filter(|s| !s.url.is_empty()).collect();
-        self.store.batch(|s| list.iter().try_for_each(|k| s.put_sticker(k.id, &k.url)))?;
-        self.emit(Event::Stickers(list));
+        let found = match self.need_api() {
+            Ok(api) => api.find_stickers(&keyword).await,
+            Err(e) => Err(e),
+        };
+        let list = found.as_ref().cloned().unwrap_or_default();
+        self.emit(Event::Stickers(keyword, list));
+        found.map(drop)
+    }
+
+    /// Something public that Zalo keeps on the web. It is compressed whether asked for or not.
+    async fn public(&self, url: &str) -> Result<Value> {
+        use std::io::Read;
+        let url = url::Url::parse(&url.replacen("http://", "https://", 1)).ok().filter(media_allowed);
+        let url = url.ok_or_else(|| Error::Other("Địa chỉ nằm ngoài Zalo".into()))?;
+        let bytes =
+            self.media.get(url).timeout(Duration::from_secs(20)).send().await?.error_for_status()?.bytes().await?;
+        if !bytes.starts_with(&[0x1f, 0x8b]) {
+            return Ok(serde_json::from_slice(&bytes)?);
+        }
+        let mut text = vec![];
+        flate2::read::GzDecoder::new(&bytes[..]).take(16 << 20).read_to_end(&mut text)?;
+        Ok(serde_json::from_slice(&text)?)
+    }
+
+    fn stored<T: serde::de::DeserializeOwned>(&self, key: &str) -> Option<T> {
+        serde_json::from_str(&self.store.get(key)?).ok()
+    }
+
+    async fn packs(&self) -> Result<()> {
+        self.emit(Event::Pack(0, self.stored("stickers_used").unwrap_or_default()));
+        let known: Option<Vec<Pack>> = self.stored("packs");
+        if let Some(list) = known.clone() {
+            self.emit(Event::Packs(list));
+        }
+        if known.is_some() && self.fresh("packs_at", Duration::from_secs(86_400)) {
+            return Ok(());
+        }
+        let own = async {
+            let v = self.need_api()?.packs().await?;
+            let without: Vec<u64> = v["exCateIds"].as_array().into_iter().flatten().map(id_of).collect();
+            let listed = match str_of(&v["dataUrl"]) {
+                url if url.is_empty() => vec![],
+                url => packs::from_list(&self.public(&url).await.unwrap_or_default(), &without),
+            };
+            Ok::<_, Error>(if listed.is_empty() { packs::from_list(&v["data"], &without) } else { listed })
+        };
+        let (own, shop) = tokio::join!(own, self.public(packs::SHOP));
+        let own = own.inspect_err(quiet).unwrap_or_default();
+        let shop = shop.inspect_err(quiet).map(|v| packs::from_shop(&v)).unwrap_or_default();
+        crate::log::write(format!("sticker packs: {} of the account, {} in the shop", own.len(), shop.len()));
+        // Both are needed for the next look to wait a day.
+        let whole = !own.is_empty() && !shop.is_empty();
+        let list = packs::merge(own, shop);
+        if list.is_empty() {
+            return if known.is_some() {
+                Ok(())
+            } else {
+                Err(Error::Other("Không tải được kho nhãn dán".into()))
+            };
+        }
+        self.store.set("packs", &serde_json::to_string(&list)?)?;
+        if whole {
+            self.store.set("packs_at", &now_ms().to_string())?;
+        }
+        self.emit(Event::Packs(list));
+        Ok(())
+    }
+
+    async fn pack(&self, id: u64) -> Result<()> {
+        if id == 0 {
+            self.emit(Event::Pack(0, self.stored("stickers_used").unwrap_or_default()));
+            return Ok(());
+        }
+        let (key, at) = (format!("pack:{id}"), format!("pack_at:{id}"));
+        let known: Option<Vec<Sticker>> = self.stored(&key);
+        if let Some(list) = known.clone() {
+            self.emit(Event::Pack(id, list));
+            if self.fresh(&at, Duration::from_secs(7 * 86_400)) {
+                return Ok(());
+            }
+        }
+        let mut list = match self.api() {
+            Some(api) => api.pack(id).await.inspect_err(quiet).unwrap_or_default(),
+            None => vec![],
+        };
+        if list.is_empty() {
+            let packs: Vec<Pack> = self.stored("packs").unwrap_or_default();
+            let shop = packs.iter().find(|p| p.id == id).and_then(|p| packs::shop_pack(&p.key));
+            if let Some(url) = shop {
+                list = packs::shop_stickers(&self.public(&url).await?, id);
+            }
+        }
+        if list.is_empty() {
+            self.emit(Event::Pack(id, known.unwrap_or_default()));
+            return Ok(());
+        }
+        self.store.set(&key, &serde_json::to_string(&list)?)?;
+        self.store.set(&at, &now_ms().to_string())?;
+        self.emit(Event::Pack(id, list));
         Ok(())
     }
 

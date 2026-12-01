@@ -16,6 +16,7 @@ use std::{
 use zalo_core::{
     Cmd, Contact, Conv, Engine, Event, Kind, Media, Message, Request, Status, Sticker, Thread,
     engine::{Net, SyncState},
+    packs::Pack,
 };
 
 pub enum Login {
@@ -99,7 +100,6 @@ pub enum ChatEvent {
         owner: u64,
         deputies: Vec<u64>,
     },
-    Stickers(Vec<Sticker>),
 }
 
 pub enum Changed {
@@ -110,6 +110,8 @@ pub enum Changed {
     Transfers,
     /// Something arrived that deserves a sound and a flashing taskbar button.
     Alert,
+    /// Packs, what is in them, or what a search found.
+    Stickers,
     /// A phone number was looked up.
     FoundPhone,
     Dialog(Dialog),
@@ -269,7 +271,10 @@ pub struct Model {
     query: String,
     pub searching: bool,
     pub open: Option<Thread>,
-    pub stickers: HashMap<u64, Option<String>>,
+    pub pack_list: Vec<Pack>,
+    pub packs: HashMap<u64, Vec<Sticker>>,
+    /// What the last search was for, and what it found.
+    pub found_stickers: Option<(String, Vec<Sticker>)>,
     pub notice: Option<SharedString>,
     pub sync: Option<SyncState>,
     pub window_active: bool,
@@ -359,7 +364,9 @@ impl Model {
             searching: false,
             saving: None,
             open: None,
-            stickers: HashMap::new(),
+            pack_list: vec![],
+            packs: HashMap::new(),
+            found_stickers: None,
             notice: None,
             sync: None,
             window_active: false,
@@ -624,16 +631,6 @@ impl Model {
         self.send(Cmd::Jump(t, id));
     }
 
-    /// The url of a sticker, asking the engine once when unknown.
-    pub fn sticker(&mut self, id: u64) -> Option<String> {
-        if let Some(known) = self.stickers.get(&id) {
-            return known.clone();
-        }
-        self.stickers.insert(id, None);
-        self.send(Cmd::StickerUrl(id));
-        None
-    }
-
     pub fn notify_user(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         self.notice = Some(text.into());
         self.notice_id += 1;
@@ -783,7 +780,6 @@ impl Model {
                             if let Some(t) = self.open.filter(|t| t.kind == Kind::Group) {
                                 self.send(Cmd::Members(t.id));
                             }
-                            self.stickers.retain(|_, url| url.is_some());
                             images::retry(cx);
                             cx.emit(Changed::Transfers);
                         }
@@ -834,9 +830,17 @@ impl Model {
                 self.hits = list.collect();
                 self.lists_changed = true;
             }
-            Event::StickerUrl(id, url) => {
-                self.stickers.insert(id, Some(url));
-                cx.emit(Changed::Transfers);
+            Event::Packs(list) => {
+                self.pack_list = list;
+                cx.emit(Changed::Stickers);
+            }
+            Event::Pack(id, list) => {
+                self.packs.insert(id, list);
+                cx.emit(Changed::Stickers);
+            }
+            Event::Stickers(query, list) => {
+                self.found_stickers = Some((query, list));
+                cx.emit(Changed::Stickers);
             }
             Event::Notice(text) => self.notify_user(text, cx),
             Event::Transfer { url, done, total } => {
@@ -913,11 +917,6 @@ impl Model {
                     cx.emit(Changed::App);
                 }
                 self.notify_user(format!("Bạn không còn trong nhóm {name}"), cx);
-            }
-            Event::Stickers(list) => {
-                if let Some(t) = self.open {
-                    self.chat(t, ChatEvent::Stickers(list), cx);
-                }
             }
         }
     }

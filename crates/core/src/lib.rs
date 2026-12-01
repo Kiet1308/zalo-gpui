@@ -8,6 +8,7 @@ pub mod http;
 pub mod log;
 pub mod login;
 pub mod model;
+pub mod packs;
 pub mod social;
 pub mod socket;
 pub mod store;

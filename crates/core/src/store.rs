@@ -50,7 +50,6 @@ CREATE TRIGGER IF NOT EXISTS find_drop AFTER DELETE ON msg BEGIN DELETE FROM fin
 CREATE TABLE IF NOT EXISTS react(
   kind INTEGER, conv INTEGER, msg INTEGER, uid INTEGER, icon TEXT NOT NULL,
   PRIMARY KEY(kind, conv, msg, uid)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS sticker(id INTEGER PRIMARY KEY, url TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;
 ";
 
@@ -508,17 +507,6 @@ impl Store {
         let mut q = self.0.prepare_cached(&sql)?;
         let rows = q.query_map(params![t.kind as u8, t.id as i64, ts, id, limit], msg_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
-    }
-
-    // ---- stickers ----
-
-    pub fn sticker(&self, id: u64) -> Option<String> {
-        self.0.query_row("SELECT url FROM sticker WHERE id = ?", [id as i64], |r| r.get(0)).ok()
-    }
-
-    pub fn put_sticker(&self, id: u64, url: &str) -> Result<()> {
-        self.0.execute("INSERT OR REPLACE INTO sticker VALUES(?, ?)", params![id as i64, url])?;
-        Ok(())
     }
 }
 

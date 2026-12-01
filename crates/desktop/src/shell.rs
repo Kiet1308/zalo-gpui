@@ -105,7 +105,7 @@ impl Shell {
                 }
                 Changed::Dialog(d) => this.open_dialog(*d, window, cx),
                 Changed::Created(made) => this.created(*made, window, cx),
-                Changed::Chat(..) | Changed::Transfers | Changed::FoundPhone => {}
+                Changed::Chat(..) | Changed::Transfers | Changed::FoundPhone | Changed::Stickers => {}
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();

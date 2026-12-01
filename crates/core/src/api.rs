@@ -5,7 +5,7 @@ use crate::{
     http::{Client, open},
     id_of, int_of,
     login::Account,
-    now_ms, str_of, unwrap_json, video,
+    now_ms, packs, str_of, unwrap_json, video,
 };
 use reqwest::multipart::{Form, Part};
 use serde_json::{Map, Value, json};
@@ -572,17 +572,44 @@ impl Api {
 
     // ---- stickers ----
 
-    pub async fn sticker_search(&self, keyword: &str) -> Result<Vec<u64>> {
-        let p = json!({ "keyword": keyword, "gif": 1, "guggy": 0, "imei": &*self.client.imei });
-        let v = self.get("sticker", "/api/message/sticker/suggest/stickers", Some(p)).await?;
-        Ok(v["sugg_sticker"].as_array().into_iter().flatten().map(|s| id_of(&s["sticker_id"])).collect())
+    /// Two searches: one by meaning, which knows few but fitting ones, and one by name.
+    pub async fn find_stickers(&self, keyword: &str) -> Result<Vec<Sticker>> {
+        let imei = &*self.client.imei;
+        let p = json!({ "keyword": keyword, "gif": 1, "guggy": 0, "imei": imei });
+        let suggested = self.get("sticker", "/api/message/sticker/suggest/stickers", Some(p));
+        let p = json!({ "keyword": keyword, "limit": 60, "srcType": 0, "imei": imei });
+        let named = self.get("sticker", "/api/message/sticker/search", Some(p));
+        let (suggested, named) = tokio::join!(suggested, named);
+        let mut out: Vec<Sticker> = vec![];
+        for list in
+            [suggested.as_ref().map(|v| packs::stickers(&v["sugg_sticker"])), named.as_ref().map(packs::stickers)]
+        {
+            for s in list.unwrap_or_default() {
+                if out.iter().all(|o| o.id != s.id) {
+                    out.push(s);
+                }
+            }
+        }
+        match (suggested, named) {
+            (Err(e), Err(_)) => Err(e),
+            _ => Ok(out),
+        }
     }
 
+    /// What has to be known of a sticker to send it.
     pub async fn sticker(&self, id: u64) -> Result<Sticker> {
         let v = self.get("sticker", "/api/message/sticker/sticker_detail", Some(json!({ "sid": id }))).await?;
-        // The still image: an animated one costs every frame in RAM.
-        let url = ["stickerUrl", "stickerWebpUrl"].iter().map(|k| str_of(&v[*k])).find(|u| !u.is_empty());
-        Ok(Sticker { id, cate: id_of(&v["cateId"]), kind: id_of(&v["type"]), url: url.unwrap_or_default() })
+        Ok(Sticker { id, cate: id_of(&v["cateId"]), kind: id_of(&v["type"]), url: packs::picture(id) })
+    }
+
+    /// The packs of this account. Returns them, or where they are, and which are not for it.
+    pub async fn packs(&self) -> Result<Value> {
+        self.get("sticker", "/api/message/sticker/category/list/v2", Some(json!({}))).await
+    }
+
+    pub async fn pack(&self, id: u64) -> Result<Vec<Sticker>> {
+        let p = json!({ "cid": id.to_string() });
+        Ok(packs::stickers(&self.get("sticker", "/api/message/sticker/category/sticker_detail", Some(p)).await?))
     }
 }
 

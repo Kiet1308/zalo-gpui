@@ -1,7 +1,7 @@
 //! Decoded images, scaled to the size they are drawn at and bounded by bytes.
 
 use gpui::{App, Context, Entity, EntityId, Global, RenderImage, Window, prelude::*};
-use image::{DynamicImage, Frame, ImageReader, Limits};
+use image::{Delay, DynamicImage, Frame, ImageReader, Limits};
 use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
@@ -77,6 +77,17 @@ pub fn get(url: &str, px: f32, window: &Window, cx: &mut App) -> Option<Arc<Rend
         return None;
     }
     let side = (px * window.scale_factor()).ceil() as u32;
+    let view = window.current_view();
+    let images = cx.global::<ImagesHandle>().0.clone();
+    images.update(cx, |this, cx| this.get(url, side, view, cx))
+}
+
+/// Marks a strip of square frames.
+const FILM: u32 = 1 << 31;
+
+/// A moving picture from a strip of frames. It plays by itself for as long as it is drawn.
+pub fn film(url: &str, px: f32, window: &Window, cx: &mut App) -> Option<Arc<RenderImage>> {
+    let side = (px * window.scale_factor()).ceil() as u32 | FILM;
     let view = window.current_view();
     let images = cx.global::<ImagesHandle>().0.clone();
     images.update(cx, |this, cx| this.get(url, side, view, cx))
@@ -270,8 +281,33 @@ fn decode(bytes: &[u8], side: u32) -> Option<(RenderImage, usize)> {
     limits.max_alloc = Some(256 << 20);
     reader.limits(limits);
     let img = reader.decode().ok()?;
+    if side & FILM != 0 {
+        return frames(img, side & !FILM);
+    }
     let img = if img.width().max(img.height()) > side { img.thumbnail(side, side) } else { img };
     Some(to_render(img))
+}
+
+/// Cuts a strip into its frames. Few enough of them to stay small.
+fn frames(img: DynamicImage, side: u32) -> Option<(RenderImage, usize)> {
+    let (w, h) = (img.width(), img.height());
+    let n = w / h.max(1);
+    if n < 2 {
+        return Some(to_render(img.thumbnail(side, side)));
+    }
+    let step = n.div_ceil(32);
+    let delay = Delay::from_numer_denom_ms(90 * step, 1);
+    let mut bytes = 0;
+    let frames = (0..n).step_by(step as usize).map(|i| {
+        let one = img.crop_imm(i * h, 0, h, h);
+        let one = if h > side { one.thumbnail(side, side) } else { one };
+        let mut rgba = one.into_rgba8();
+        rgba.pixels_mut().for_each(|p| p.0.swap(0, 2));
+        bytes += rgba.as_raw().len();
+        Frame::from_parts(rgba, 0, 0, delay)
+    });
+    let frames: Vec<Frame> = frames.collect();
+    Some((RenderImage::new(frames), bytes))
 }
 
 fn to_render(img: DynamicImage) -> (RenderImage, usize) {
@@ -339,5 +375,9 @@ mod tests {
         assert_eq!(bytes, 200 * 50 * 4);
         assert_eq!(&img.as_bytes(0).unwrap()[..4], [30, 20, 10, 255]);
         assert!(decode(b"not an image", 10).is_none());
+
+        // Four square frames side by side.
+        let (img, bytes) = decode(&png, 50 | FILM).unwrap();
+        assert_eq!((img.frame_count(), bytes), (4, 4 * 50 * 50 * 4));
     }
 }

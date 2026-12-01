@@ -56,7 +56,7 @@ impl Run {
             }
             Event::Sent { thread, cli, id } if thread == self.cloud => drop(self.sent.insert(cli, id)),
             Event::Notice(n) => self.notices.push(n),
-            Event::Stickers(list) => self.stickers = list,
+            Event::Stickers(_, list) => self.stickers = list,
             Event::Transfer { .. } => self.progress += 1,
             Event::Downloaded { url, path, .. } => drop(self.saved.insert(url, path)),
             _ => {}

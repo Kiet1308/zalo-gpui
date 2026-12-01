@@ -24,7 +24,7 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-use zalo_core::{Body, Cmd, Kind, Message, Status, Thread, reaction_emoji};
+use zalo_core::{Body, Cmd, Kind, Message, Status, Thread, packs, reaction_emoji};
 
 /// Past this many loaded messages the oldest are dropped again while the user sits at the bottom.
 const KEEP: usize = 300;
@@ -446,11 +446,7 @@ impl Timeline {
                     }
                 }
             }
-            ChatEvent::Typing(_)
-            | ChatEvent::Members { .. }
-            | ChatEvent::Stickers(_)
-            | ChatEvent::Found { .. }
-            | ChatEvent::Media { .. } => {
+            ChatEvent::Typing(_) | ChatEvent::Members { .. } | ChatEvent::Found { .. } | ChatEvent::Media { .. } => {
                 return;
             }
         }
@@ -869,8 +865,12 @@ impl Timeline {
                     .into_any_element()
             }
             Body::Sticker { id, .. } => {
-                let url = self.model.update(cx, |m, _| m.sticker(*id)).unwrap_or_default();
-                let pic = images::get(&url, 130., window, cx);
+                let still = images::get(&packs::picture(*id), 130., window, cx);
+                // Moves while the mouse is on its row.
+                let pic = match self.hovered == Some(it.m.id) {
+                    true => images::film(&packs::frames(*id), 130., window, cx).or(still),
+                    false => still,
+                };
                 div()
                     .size(px(130.))
                     .when_some(pic, |d, i| d.child(img(i).size_full().object_fit(ObjectFit::Contain)))
