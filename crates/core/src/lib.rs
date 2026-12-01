@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod crypto;
+pub mod download;
 pub mod engine;
 pub mod http;
 pub mod log;

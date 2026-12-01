@@ -68,7 +68,7 @@ impl Shell {
                     let search = this.sidebar.read(cx).search.clone();
                     search.update(cx, |s, cx| s.focus(window, cx));
                 }
-                Changed::Chat(..) => {}
+                Changed::Chat(..) | Changed::Transfers => {}
             }),
             cx.observe_window_activation(window, |this, window, cx| {
                 let active = window.is_window_active();

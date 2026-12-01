@@ -88,6 +88,17 @@ impl Store {
         self.get(url).filter(|_| url.starts_with("local:")).map(PathBuf::from)
     }
 
+    pub fn set_saved(&self, url: &str, path: &Path) -> Result<()> {
+        self.set(&format!("saved:{url}"), &path.to_string_lossy())
+    }
+
+    /// Downloads made so far and where they went.
+    pub fn saved(&self) -> Result<Vec<(String, PathBuf)>> {
+        let mut q = self.0.prepare("SELECT substr(k, 7), v FROM kv WHERE k >= 'saved:' AND k < 'saved;'")?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, PathBuf::from(r.get::<_, String>(1)?))))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Local data belongs to one account; another one starts clean.
     pub fn wipe(&self) -> Result<()> {
         self.0.execute_batch(
@@ -569,6 +580,15 @@ mod tests {
         s.set("other", "C:/b.png").unwrap();
         assert_eq!(s.own_file("local:5"), Some("C:/a.png".into()));
         assert_eq!((s.own_file("other"), s.own_file("local:6")), (None, None));
+    }
+
+    #[test]
+    fn saved_files_are_remembered() {
+        let s = store();
+        s.set("save", "x").unwrap();
+        s.set("savedx", "x").unwrap();
+        s.set_saved("https://a/b", Path::new("C:/b.pdf")).unwrap();
+        assert_eq!(s.saved().unwrap(), [("https://a/b".into(), "C:/b.pdf".into())]);
     }
 
     #[test]

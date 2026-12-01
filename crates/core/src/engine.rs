@@ -3,7 +3,7 @@
 use crate::{
     Body, Contact, Conv, Error, Kind, Message, Quote, Result, Status, Sticker, Thread,
     api::{self, Api},
-    crypto,
+    crypto, download,
     http::{Client, USER_AGENT, is_zalo_host},
     id_of, int_of,
     login::{QrEnd, QrEvent},
@@ -75,6 +75,7 @@ pub enum Cmd {
         name: String,
         open: bool,
     },
+    CancelDownload(String),
     Reconnect,
     Logout,
 }
@@ -169,10 +170,21 @@ pub enum Event {
     },
     Stickers(Vec<Sticker>),
     StickerUrl(u64, String),
+    /// Bytes of a download or an upload, by the url in its message. `total` is 0 while unknown.
+    Transfer {
+        url: String,
+        done: u64,
+        total: u64,
+    },
+    /// A transfer ended without a file to show for it: an upload, a failure or a cancelled download.
+    Stopped(String),
     Downloaded {
+        url: String,
         path: PathBuf,
         open: bool,
     },
+    /// Earlier downloads.
+    Saved(Vec<(String, PathBuf)>),
     Net(Net),
     Notice(String),
 }
@@ -240,6 +252,8 @@ struct Ctx {
     /// Tasks tied to the signed-in account.
     session: RefCell<Vec<AbortHandle>>,
     media: reqwest::Client,
+    /// Running downloads; dropping the sender cancels one.
+    downloads: RefCell<HashMap<String, oneshot::Sender<()>>>,
     media_slots: Semaphore,
     reconnect: Notify,
 }
@@ -290,6 +304,7 @@ async fn run(
         lookup: Notify::new(),
         session: RefCell::default(),
         media,
+        downloads: RefCell::default(),
         media_slots: Semaphore::new(6),
         reconnect: Notify::new(),
     });
@@ -310,7 +325,15 @@ async fn run(
 
     // Nobody waits for the cache sweep; it only trims old files.
     let cache = cx.dir.join("cache");
-    tokio::task::spawn_blocking(move || prune(&cache, CACHE_LIMIT));
+    tokio::task::spawn_blocking(move || {
+        prune(&cache, CACHE_LIMIT);
+        if let Some(dir) = download::folder().filter(|_| !offline) {
+            download::clean(&dir);
+        }
+    });
+    if let Ok(saved) = cx.store.saved() {
+        cx.emit(Event::Saved(saved));
+    }
 
     let mut qr: Option<AbortHandle> = None;
     while let Some(cmd) = rx.recv().await {
@@ -340,11 +363,18 @@ async fn run(
 
 /// Media urls come from other users, so they may only point at Zalo's own CDNs over https.
 fn media_allowed(url: &url::Url) -> bool {
-    let cdn = ["zmdcdn.me", "zascdn.me", "dlfl.vn", "dlfl.me"];
+    // The hosts Zalo Web allows itself to fetch from; videos redirect from one to another.
+    let cdn =
+        ["zmdcdn.me", "zascdn.me", "dlfl.vn", "dlfl.me", "dlfl.info", "dlmd.me", "mdchat.me", "flchat.vn", "pchat.vn"];
     url.scheme() == "https"
         && url.host_str().is_some_and(|h| {
             is_zalo_host(h) || cdn.iter().any(|d| h.strip_suffix(d).is_some_and(|p| p.is_empty() || p.ends_with('.')))
         })
+}
+
+/// Most photos come as JPEG XL, which nothing here decodes. The servers keep a JPEG under the matching name.
+fn as_jpeg(url: &str) -> String {
+    url.replace("/jxl/", "/jpg/").replace(".jxl", ".jpg")
 }
 
 /// Deletes the least recently written cache files until the directory fits.
@@ -1202,8 +1232,30 @@ impl Ctx {
                 Ok(())
             }
             Cmd::Download { url, name, open } => {
-                let path = self.download(&url, &name).await?;
-                self.emit(Event::Downloaded { path, open });
+                let (stop, stopped) = oneshot::channel::<()>();
+                if self.downloads.borrow().contains_key(&url) {
+                    return Ok(());
+                }
+                self.downloads.borrow_mut().insert(url.clone(), stop);
+                let res = tokio::select! {
+                    r = self.download(&url, &name) => Some(r),
+                    _ = stopped => None,
+                };
+                self.downloads.borrow_mut().remove(&url);
+                match res {
+                    Some(Ok(path)) => {
+                        self.store.set_saved(&url, &path)?;
+                        self.emit(Event::Downloaded { url, path, open });
+                        Ok(())
+                    }
+                    res => {
+                        self.emit(Event::Stopped(url));
+                        res.map_or(Ok(()), |r| r.map(drop))
+                    }
+                }
+            }
+            Cmd::CancelDownload(url) => {
+                self.downloads.borrow_mut().remove(&url);
                 Ok(())
             }
             Cmd::Reconnect => {
@@ -1372,11 +1424,12 @@ impl Ctx {
                 None => (Body::File { url: url.clone(), name, size }, "share.file", None),
             };
             self.store.set(&url, &path.to_string_lossy())?;
-            queue.push((self.pending(t, body, kind, None)?, path, album));
+            queue.push((self.pending(t, body, kind, None)?, url, path, album));
         }
         let mut failed = None;
-        for (cli, path, album) in queue {
-            let res = self.send_file(t, cli, &path, album).await;
+        for (cli, url, path, album) in queue {
+            let res = self.send_file(t, cli, &url, &path, album).await;
+            self.emit(Event::Stopped(url));
             // One bad file must not hold back the rest.
             if let Err(e) = self.settle(t, cli, res) {
                 failed = Some(e);
@@ -1385,9 +1438,10 @@ impl Ctx {
         failed.map_or(Ok(()), Err)
     }
 
-    async fn send_file(&self, t: Thread, cli: u64, path: &Path, album: Option<api::Album>) -> Result<u64> {
+    async fn send_file(&self, t: Thread, cli: u64, url: &str, path: &Path, album: Option<api::Album>) -> Result<u64> {
         let api = self.need_api()?;
-        let mut up = api.upload(t, cli, path, album).await?;
+        let progress = |done, total| self.emit(Event::Transfer { url: url.to_owned(), done, total });
+        let mut up = api.upload(t, cli, path, album, progress).await?;
         if let Some(id) = up.wait_for.take() {
             let ready = self.finished.borrow_mut().remove(&id);
             let url = match ready {
@@ -1443,6 +1497,7 @@ impl Ctx {
         if let Some(path) = self.store.own_file(url) {
             return std::fs::read(path).ok();
         }
+        let url = &as_jpeg(url);
         let path = self.dir.join("cache").join(crypto::md5_hex(url));
         if let Ok(hit) = std::fs::read(&path) {
             return Some(hit);
@@ -1463,47 +1518,11 @@ impl Ctx {
     }
 
     async fn download(&self, url: &str, name: &str) -> Result<PathBuf> {
-        use std::io::Write;
-        let url = url::Url::parse(url).ok().filter(media_allowed);
-        let url = url.ok_or_else(|| Error::Other("Tệp nằm ngoài máy chủ Zalo".into()))?;
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
-        let dir = home.map(PathBuf::from).unwrap_or_else(|| self.dir.clone()).join("Downloads");
-        std::fs::create_dir_all(&dir)?;
-        let name = safe_name(name);
-        let (stem, ext) = match name.rsplit_once('.') {
-            Some((s, e)) => (s.to_owned(), format!(".{e}")),
-            None => (name.clone(), String::new()),
-        };
-        let mut res = self.media.get(url).timeout(Duration::from_secs(1800)).send().await?.error_for_status()?;
-        let mut n = 0;
-        // create_new: never overwrite a file the user already has.
-        let (path, mut file) = loop {
-            let path = dir.join(if n == 0 { name.clone() } else { format!("{stem} ({n}){ext}") });
-            match std::fs::File::create_new(&path) {
-                Ok(f) => break (path, f),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 999 => n += 1,
-                Err(e) => return Err(e.into()),
-            }
-        };
-        let copied: Result<()> = async {
-            while let Some(chunk) = res.chunk().await? {
-                file.write_all(&chunk)?;
-            }
-            Ok(())
-        }
-        .await;
-        if let Err(e) = copied {
-            let _ = std::fs::remove_file(&path);
-            return Err(e);
-        }
-        // Mark of the web, so Windows warns before running what a contact sent.
-        #[cfg(windows)]
-        {
-            let mut stream = path.clone().into_os_string();
-            stream.push(":Zone.Identifier");
-            let _ = std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n");
-        }
-        Ok(path)
+        let source = url::Url::parse(&as_jpeg(url)).ok().filter(media_allowed);
+        let source = source.ok_or_else(|| Error::Other("Tệp nằm ngoài máy chủ Zalo".into()))?;
+        let dir = download::folder().unwrap_or_else(|| self.dir.join("Downloads"));
+        let progress = |done, total| self.emit(Event::Transfer { url: url.to_owned(), done, total });
+        download::save(&self.media, source, &dir, name, progress).await
     }
 }
 
@@ -1522,10 +1541,19 @@ mod tests {
     }
 
     #[test]
+    fn photos_are_asked_for_as_jpeg() {
+        assert_eq!(as_jpeg("https://p.zdn.vn/jxl/a/b.jxl?x=1"), "https://p.zdn.vn/jpg/a/b.jpg?x=1");
+        assert_eq!(as_jpeg("https://p.zdn.vn/jpg/b.jpg"), "https://p.zdn.vn/jpg/b.jpg");
+        assert_eq!(as_jpeg("local:5"), "local:5");
+    }
+
+    #[test]
     fn media_hosts() {
         let ok = |u: &str| media_allowed(&u.parse().unwrap());
         assert!(ok("https://f20-zpc.zdn.vn/jpg/1.jpg"));
         assert!(ok("https://s120-ava-talk.zadn.vn/x"));
+        assert!(ok("https://v1.dlmd.me/x") && ok("https://a.b.mdchat.me/x"));
+        assert!(!ok("https://evilmdchat.me/x"));
         assert!(!ok("http://f20-zpc.zdn.vn/x"));
         assert!(!ok("https://192.168.1.1/x"));
         assert!(!ok("https://zdn.vn.evil.com/x"));

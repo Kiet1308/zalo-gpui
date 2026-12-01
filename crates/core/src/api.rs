@@ -296,7 +296,15 @@ impl Api {
     }
 
     /// Uploads one file chunk by chunk, reading only a chunk at a time.
-    pub async fn upload(&self, t: Thread, cli: u64, path: &Path, album: Option<Album>) -> Result<Uploaded> {
+    /// `progress` gets the bytes the server has.
+    pub async fn upload(
+        &self,
+        t: Thread,
+        cli: u64,
+        path: &Path,
+        album: Option<Album>,
+        progress: impl Fn(u64, u64),
+    ) -> Result<Uploaded> {
         use std::io::Read;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -314,6 +322,7 @@ impl Api {
         let mut file = std::fs::File::open(path)?;
         let mut hash = <md5::Md5 as md5::Digest>::new();
         let mut reply = Value::Null;
+        progress(0, size);
         for chunk in 1..=chunks {
             let mut buf = Vec::new();
             (&mut file).take(self.acc.chunk as u64).read_to_end(&mut buf)?;
@@ -331,6 +340,7 @@ impl Api {
             if done("photoId") || done("fileId") {
                 reply = v;
             }
+            progress(size.min(chunk * self.acc.chunk as u64), size);
         }
         if reply.is_null() {
             return Err(Error::Other("Máy chủ không xác nhận tệp tải lên".into()));

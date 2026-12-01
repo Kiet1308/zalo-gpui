@@ -1,13 +1,14 @@
 //! Window-independent state. It outlives the window so the app can sit in the tray with almost nothing loaded.
 
 use crate::{images, text};
-use gpui::{Context, EventEmitter, RenderImage, SharedString, SystemNotification};
+use gpui::{App, Context, EventEmitter, RenderImage, SharedString, SystemNotification};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
+    time::Instant,
 };
 use zalo_core::{
     Cmd, Contact, Conv, Engine, Event, Kind, Message, Status, Sticker, Thread,
@@ -66,11 +67,56 @@ pub enum Changed {
     /// Login state, connection, notices.
     App,
     Lists,
+    /// Downloads and uploads.
+    Transfers,
     Select(Thread),
     /// Keyboard commands, handled by the window.
     Dismiss,
     FocusSearch,
     Chat(Thread, Rc<std::cell::RefCell<Option<ChatEvent>>>),
+}
+
+/// A download or upload under way.
+pub struct Transfer {
+    pub done: u64,
+    pub total: u64,
+    since: Instant,
+}
+
+impl Transfer {
+    /// 0 to 1, also while the total is unknown.
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 { 0. } else { (self.done as f32 / self.total as f32).min(1.) }
+    }
+
+    pub fn describe(&self) -> SharedString {
+        let mut s = text::size(self.done);
+        if self.total > 0 {
+            s = format!("{s} / {}", text::size(self.total));
+        }
+        // The first moments say little about the speed.
+        let secs = self.since.elapsed().as_secs_f64();
+        if secs > 0.5 && self.done > 0 {
+            s = format!("{s} · {}/s", text::size((self.done as f64 / secs) as u64));
+        }
+        s.into()
+    }
+}
+
+fn show_file(path: &Path, cx: &App) {
+    if runs(path) {
+        cx.reveal_path(path);
+    } else {
+        cx.open_with_system(path);
+    }
+}
+
+/// Files that run something when opened. They are shown in their folder instead.
+fn runs(path: &Path) -> bool {
+    const KINDS: &str = " exe com bat cmd msi msix appx msc scr pif cpl jar js jse vbs vbe wsf wsh ps1 reg hta lnk url \
+                          inf chm application appinstaller gadget iso img vhd vhdx library-ms search-ms ";
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    KINDS.contains(&format!(" {ext} "))
 }
 
 /// What was being written in a conversation and has not been sent.
@@ -132,6 +178,10 @@ pub struct Model {
     pub sync: Option<SyncState>,
     pub window_active: bool,
     pub drafts: HashMap<Thread, Draft>,
+    /// By the url in the message.
+    pub transfers: HashMap<String, Transfer>,
+    /// Finished downloads by url.
+    pub saved: HashMap<String, PathBuf>,
     /// Where drafts outlive the window, which is gone while the app waits in the tray.
     drafts_file: Option<PathBuf>,
     /// Conversation to show once the lists are in.
@@ -184,6 +234,8 @@ impl Model {
             window_active: false,
             drafts: drafts_file.as_deref().map(load_drafts).unwrap_or_default(),
             drafts_file,
+            transfers: HashMap::new(),
+            saved: HashMap::new(),
             first,
             notice_id: 0,
             lists_changed: false,
@@ -202,6 +254,22 @@ impl Model {
         if let Some(path) = &self.drafts_file {
             // The window is closing, so there is nobody left to tell.
             let _ = save_drafts(path, &self.drafts);
+        }
+    }
+
+    /// Opens a file that was downloaded before, or downloads it. `open` is what to do once it is here.
+    pub fn open_file(&mut self, url: &str, name: &str, open: bool, cx: &mut Context<Self>) {
+        if let Some(path) = self.saved.get(url) {
+            if path.is_file() {
+                return show_file(path, cx);
+            }
+            // Moved or deleted since.
+            self.saved.remove(url);
+        }
+        if !self.transfers.contains_key(url) {
+            self.transfers.insert(url.to_owned(), Transfer { done: 0, total: 0, since: Instant::now() });
+            self.send(Cmd::Download { url: url.to_owned(), name: name.to_owned(), open });
+            cx.emit(Changed::Transfers);
         }
     }
 
@@ -413,14 +481,26 @@ impl Model {
                 cx.emit(Changed::App);
             }
             Event::Notice(text) => self.notify_user(text, cx),
-            Event::Downloaded { path, open } => {
-                if open {
-                    cx.open_with_system(&path);
-                } else {
-                    cx.reveal_path(&path);
-                }
+            Event::Transfer { url, done, total } => {
+                let t = self.transfers.entry(url).or_insert(Transfer { done, total, since: Instant::now() });
+                (t.done, t.total) = (done, total);
+                cx.emit(Changed::Transfers);
+            }
+            Event::Stopped(url) => {
+                self.transfers.remove(&url);
+                cx.emit(Changed::Transfers);
+            }
+            Event::Saved(list) => self.saved.extend(list),
+            Event::Downloaded { url, path, open } => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                self.notify_user(format!("Đã tải {name}"), cx);
+                if open {
+                    show_file(&path, cx);
+                } else {
+                    self.notify_user(format!("Đã tải {name}"), cx);
+                }
+                self.transfers.remove(&url);
+                self.saved.insert(url, path);
+                cx.emit(Changed::Transfers);
             }
             Event::Message { thread, msg, live } => {
                 if live {
@@ -472,6 +552,27 @@ pub fn data_dir() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_are_not_started() {
+        for name in ["a.exe", "B.EXE", "x.pdf.lnk", "y.Ps1", "z.url"] {
+            assert!(runs(Path::new(name)), "{name}");
+        }
+        for name in ["a.pdf", "b.mp4", "c", "d.docx", "e.exe.txt"] {
+            assert!(!runs(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn transfers_are_described() {
+        let now = Instant::now();
+        let t = Transfer { done: 5 << 20, total: 10 << 20, since: now };
+        assert_eq!((t.fraction(), &*t.describe()), (0.5, "5.0 MB / 10.0 MB"));
+        let t = Transfer { done: 0, total: 0, since: now };
+        assert_eq!((t.fraction(), &*t.describe()), (0., "0 B"));
+        let t = Transfer { done: 4 << 20, total: 0, since: now - std::time::Duration::from_secs(2) };
+        assert!(t.describe().starts_with("4.0 MB · 2.0 MB/s"), "{}", t.describe());
+    }
 
     #[test]
     fn drafts_survive_the_window() {

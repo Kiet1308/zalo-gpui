@@ -154,6 +154,7 @@ impl Chat {
                     }
                 }
                 Changed::Lists | Changed::App => cx.notify(),
+                Changed::Transfers => this.timeline.update(cx, |_, cx| cx.notify()),
                 _ => {}
             }),
             cx.subscribe_in(&input, window, |this, _, e: &InputEvent, window, cx| match e {
@@ -1080,7 +1081,7 @@ impl Chat {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
                         let name = format!("zalo-{}.jpg", zalo_core::now_ms());
-                        this.cmd(Cmd::Download { url: save.clone(), name, open: false }, cx);
+                        this.model.update(cx, |m, cx| m.open_file(&save, &name, false, cx));
                     }))
                     .child(icon("down", 20., gpui::white())),
             );

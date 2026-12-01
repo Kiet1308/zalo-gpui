@@ -584,6 +584,7 @@ impl Timeline {
                 let full = if url.is_empty() { thumb.clone() } else { url.clone() };
                 let (w, h) = fit(*w, *h, PHOTO);
                 let pic = picture(("photo", ix), if thumb.is_empty() { url } else { thumb }, w, h, c, window, cx)
+                    .children(self.bar(url, c, cx))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::View(full.clone()))));
                 div()
                     .flex()
@@ -595,15 +596,18 @@ impl Timeline {
             }
             Body::Video { url, thumb, w, h, .. } => {
                 let (w, h) = fit(*w, *h, PHOTO);
-                let play = div().absolute().inset_0().flex().items_center().justify_center().child(
-                    div().size(px(48.)).rounded_full().bg(c.shade).flex().items_center().justify_center().child(icon(
-                        "play",
-                        22.,
-                        gpui::white(),
-                    )),
-                );
+                let percent = self.model.read(cx).transfers.get(url).map(|t| format!("{:.0}%", t.fraction() * 100.));
+                let disc =
+                    div().size(px(48.)).rounded_full().bg(c.shade).flex().items_center().justify_center().map(|d| {
+                        match percent {
+                            Some(p) => d.text_size(px(13.)).text_color(gpui::white()).child(p),
+                            None => d.child(icon("play", 22., gpui::white())),
+                        }
+                    });
+                let play = div().absolute().inset_0().flex().items_center().justify_center().child(disc);
                 picture(("video", ix), thumb, w, h, c, window, cx)
                     .child(play)
+                    .children(self.bar(url, c, cx))
                     .on_click(self.download(url, format!("zalo-{}.mp4", it.m.id), true))
                     .into_any_element()
             }
@@ -616,13 +620,41 @@ impl Timeline {
                     .into_any_element()
             }
             Body::Voice { url } => card(("voice", ix), "mic", "Tin nhắn thoại".into(), "Nhấn để nghe".into(), c)
+                .children(self.bar(url, c, cx))
                 .on_click(self.download(url, format!("zalo-{}.m4a", it.m.id), true))
                 .into_any_element(),
-            Body::File { url, name, size } => card(("file", ix), "file", it.text.clone(), text::size(*size).into(), c)
-                .when(url.starts_with("https"), |d| {
-                    d.child(icon("down", 18., c.muted)).on_click(self.download(url, name.clone(), false))
-                })
-                .into_any_element(),
+            Body::File { url, name, size } => {
+                let m = self.model.read(cx);
+                let (moving, saved) = (m.transfers.get(url), m.saved.get(url).cloned());
+                let remote = url.starts_with("https");
+                let sub = match moving {
+                    Some(t) => t.describe(),
+                    None if saved.is_some() => format!("{} · Đã tải", text::size(*size)).into(),
+                    None => text::size(*size).into(),
+                };
+                let (busy, key) = (moving.is_some(), url.clone());
+                let model = self.model.clone();
+                let side = div().id(("file-side", ix)).p_1().rounded_md().hover(|s| s.bg(c.accent.opacity(0.16)));
+                let side = if busy {
+                    side.child(icon("close", 16., c.muted)).on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        model.read(cx).send(Cmd::CancelDownload(key.clone()));
+                    })
+                } else if let Some(path) = saved {
+                    side.child(icon("folder", 18., c.muted)).on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        cx.reveal_path(&path);
+                    })
+                } else {
+                    side.child(icon("down", 18., c.muted))
+                };
+                // Wide enough for the progress line, so the bubble keeps its size.
+                card(("file", ix), "file", it.text.clone(), sub, c)
+                    .min_w(px(290.))
+                    .when(remote, |d| d.child(side).on_click(self.download(url, name.clone(), false)))
+                    .children(self.bar(url, c, cx))
+                    .into_any_element()
+            }
             Body::Link { url, desc, thumb, .. } => {
                 let pic = images::get(thumb, 320., window, cx);
                 let href = url.clone();
@@ -672,6 +704,7 @@ impl Timeline {
                 let src = if thumb.is_empty() { url } else { thumb };
                 Some(
                     picture(("album", ix * 16 + k), src, side, side, c, window, cx)
+                        .children(self.bar(url, c, cx))
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::View(full.clone()))))
                         .on_mouse_down(
                             MouseButton::Right,
@@ -693,7 +726,14 @@ impl Timeline {
         open: bool,
     ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + use<> {
         let (model, url) = (self.model.clone(), url.to_owned());
-        move |_, _, cx| model.read(cx).send(Cmd::Download { url: url.clone(), name: name.clone(), open })
+        move |_, _, cx| model.update(cx, |m, cx| m.open_file(&url, &name, open, cx))
+    }
+
+    /// Progress along the bottom edge. Laid over the content, so the row keeps its height.
+    fn bar(&self, url: &str, c: &Colors, cx: &App) -> Option<gpui::Div> {
+        let t = self.model.read(cx).transfers.get(url)?;
+        let filled = div().h_full().rounded_full().bg(c.accent).w(relative(t.fraction().max(0.02)));
+        Some(div().absolute().left_0().right_0().bottom_0().h(px(4.)).rounded_full().bg(c.border).child(filled))
     }
 }
 
@@ -763,7 +803,9 @@ fn card(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .relative()
         .min_w(px(220.))
+        .pb(px(6.))
         .flex()
         .items_center()
         .gap_3()
