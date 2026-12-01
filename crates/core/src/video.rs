@@ -12,6 +12,8 @@ pub struct Info {
     pub ms: u32,
     /// A JPEG of one of its pictures.
     pub thumb: PathBuf,
+    /// Phones can play it, but this computer cannot.
+    pub blind: bool,
 }
 
 /// Longest side and data rate up to which a video goes out as it is.
@@ -44,14 +46,16 @@ mod sys {
     use super::*;
     use windows::{
         Foundation::TimeSpan,
-        Graphics::Imaging::{BitmapDecoder, BitmapEncoder},
+        Graphics::Imaging::{BitmapDecoder, BitmapEncoder, BitmapPixelFormat, SoftwareBitmap},
         Media::{
             Editing::{MediaClip, MediaComposition, VideoFramePrecision},
             MediaProperties::{MediaEncodingProfile, VideoEncodingQuality},
             Transcoding::MediaTranscoder,
         },
         Storage::{
-            CreationCollisionOption, StorageFile, StorageFolder,
+            CreationCollisionOption,
+            FileProperties::VideoOrientation,
+            StorageFile, StorageFolder,
             Streams::{DataReader, InMemoryRandomAccessStream},
         },
         core::HSTRING,
@@ -81,23 +85,51 @@ mod sys {
             let (tw, th) = if w > h { (720.min(w) as i32, 0) } else { (0, 720.min(h) as i32) };
             let pic = film.GetThumbnailAsync(at, tw, th, VideoFramePrecision::NearestKeyFrame)?.join()?;
             let bitmap = BitmapDecoder::CreateAsync(&pic)?.join()?.GetSoftwareBitmapAsync()?.join()?;
-            let out = InMemoryRandomAccessStream::new()?;
-            let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId()?, &out)?.join()?;
-            encoder.SetSoftwareBitmap(&bitmap)?;
-            encoder.FlushAsync()?.join()?;
-            let size = out.Size()? as u32;
-            let reader = DataReader::CreateDataReader(&out.GetInputStreamAt(0)?)?;
-            reader.LoadAsync(size)?.join()?;
-            let mut jpeg = vec![0; size as usize];
-            reader.ReadBytes(&mut jpeg)?;
-            Ok((w, h, ms, jpeg))
+            Ok((w, h, ms, jpeg(&bitmap)?))
         };
-        let (w, h, ms, jpeg) = look().map_err(other)?;
+        let ((w, h, ms, jpeg), blind) = match look() {
+            Ok(seen) => (seen, false),
+            Err(e) => (unseen(path).ok_or_else(|| other(e))?, true),
+        };
         if w == 0 || h == 0 || jpeg.is_empty() {
             return Err(Error::Other("Windows không đọc được video này".into()));
         }
         std::fs::write(thumb, jpeg)?;
-        Ok(Info { w, h, ms, thumb: thumb.to_owned() })
+        Ok(Info { w, h, ms, thumb: thumb.to_owned(), blind })
+    }
+
+    /// What iPhones make, on a computer that did not come with the decoder for it: what can be said without one, and
+    /// a black picture.
+    fn unseen(path: &Path) -> Option<(u32, u32, u32, Vec<u8>)> {
+        let ext = path.extension()?.to_string_lossy().to_lowercase();
+        let look = || -> windows::core::Result<(u32, u32, u32, Vec<u8>)> {
+            let file = open(path)?;
+            let codec = MediaEncodingProfile::CreateFromFileAsync(&file)?.join()?.Video()?.Subtype()?.to_string_lossy();
+            if !codec.eq_ignore_ascii_case("HEVC") || !matches!(ext.as_str(), "mp4" | "m4v" | "mov") {
+                return Err(windows::core::Error::empty());
+            }
+            let p = file.Properties()?.GetVideoPropertiesAsync()?.join()?;
+            let turned = matches!(p.Orientation()?, VideoOrientation::Rotate90 | VideoOrientation::Rotate270);
+            let (w, h) = if turned { (p.Height()?, p.Width()?) } else { (p.Width()?, p.Height()?) };
+            let ms = (p.Duration()?.Duration / 10_000).clamp(0, u32::MAX as i64) as u32;
+            let (tw, th) = fit(w / 2, h / 2);
+            let black = SoftwareBitmap::Create(BitmapPixelFormat::Bgra8, tw as i32, th as i32)?;
+            Ok((w, h, ms, jpeg(&black)?))
+        };
+        look().ok()
+    }
+
+    fn jpeg(bitmap: &SoftwareBitmap) -> windows::core::Result<Vec<u8>> {
+        let out = InMemoryRandomAccessStream::new()?;
+        let encoder = BitmapEncoder::CreateAsync(BitmapEncoder::JpegEncoderId()?, &out)?.join()?;
+        encoder.SetSoftwareBitmap(bitmap)?;
+        encoder.FlushAsync()?.join()?;
+        let size = out.Size()? as u32;
+        let reader = DataReader::CreateDataReader(&out.GetInputStreamAt(0)?)?;
+        reader.LoadAsync(size)?.join()?;
+        let mut jpeg = vec![0; size as usize];
+        reader.ReadBytes(&mut jpeg)?;
+        Ok(jpeg)
     }
 
     /// Whether phones play the file as it is, without taking long to load it.
@@ -116,7 +148,7 @@ mod sys {
     }
 
     pub fn playable(path: &Path, info: &Info, dir: &Path, progress: impl Fn(f64) + Send + 'static) -> Result<PathBuf> {
-        if fine(path, info).unwrap_or(false) {
+        if info.blind || fine(path, info).unwrap_or(false) {
             return Ok(path.to_owned());
         }
         let encode = || -> windows::core::Result<PathBuf> {

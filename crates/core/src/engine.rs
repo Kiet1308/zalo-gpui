@@ -2034,7 +2034,7 @@ impl Ctx {
         }
         let body = Body::Video { url: url.to_owned(), thumb: thumb.to_owned(), w, h, secs };
         let cli = self.pending(t, body, "chat.video.msg", None)?;
-        let v = video::Info { w, h, ms: secs * 1000, thumb: PathBuf::new() };
+        let v = video::Info { w, h, ms: secs * 1000, thumb: PathBuf::new(), blind: false };
         let res = match self.api_soon().await {
             Ok(api) => api.send_video(t, cli, url, thumb, 0, &v).await,
             Err(e) => Err(e),
@@ -2117,6 +2117,10 @@ impl Ctx {
             let looked = tokio::task::spawn_blocking(move || video::look(&file, &pic)).await;
             match looked.unwrap_or_else(|_| Err(Error::Other("video worker".into()))) {
                 Ok(v) => {
+                    if v.blind {
+                        let hint = "Video HEVC: máy này không có bộ giải mã nên gửi nguyên bản, điện thoại quá cũ có thể không phát được";
+                        self.emit(Event::Notice(hint.into()));
+                    }
                     let (url, thumb) = (local(&path)?, local(&v.thumb)?);
                     let body = Body::Video { url: url.clone(), thumb, w: v.w, h: v.h, secs: v.ms / 1000 };
                     queue.push((self.pending(t, body, "chat.video.msg", None)?, url, path, dir, v));
@@ -2136,7 +2140,7 @@ impl Ctx {
             failed = self.settle(t, cli, res).err().or(failed);
         }
         if !unread.is_empty() {
-            self.emit(Event::Notice("Windows không giải mã được video này (có thể là HEVC), nên gửi dạng tệp".into()));
+            self.emit(Event::Notice("Windows không đọc được video này, nên gửi dạng tệp".into()));
             failed = self.send_files(t, unread).await.err().or(failed);
         }
         failed.map_or(Ok(()), Err)

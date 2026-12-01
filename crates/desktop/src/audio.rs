@@ -178,6 +178,7 @@ mod sys {
             Playback::{MediaPlaybackState, MediaPlayer},
         },
         Storage::Streams::{DataReader, DataWriter, InMemoryRandomAccessStream},
+        Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_FULL, MFStartup},
         core::{HSTRING, Result},
     };
 
@@ -200,6 +201,10 @@ mod sys {
     impl Player {
         /// Blocks for a moment; not for the main thread.
         pub fn open(bytes: &[u8]) -> Option<Self> {
+            // Otherwise every player starts and ends it, which leaks some twenty handles each time.
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            // SAFETY: plain call.
+            ONCE.call_once(|| _ = unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) });
             let open = || -> Result<Self> {
                 let stream = InMemoryRandomAccessStream::new()?;
                 let writer = DataWriter::CreateDataWriter(&stream)?;

@@ -522,11 +522,14 @@ impl Render for Shell {
             let cover = div().w(view.width).h(view.height - BAR).child(d.0.clone());
             deferred(anchored().position(point(px(0.), BAR)).child(cover)).with_priority(2)
         });
+        // A playing video lies above everything else.
+        let watching = self.chat.as_ref().is_some_and(|c| c.read(cx).watching());
+        let top = if watching { px(40.) } else { px(112.) };
         base.children(dialog).when_some(notice, |d, text| {
             // Above dialogs and photos, which are often what it is about.
             d.child(
                 deferred(
-                    div().absolute().top(px(112.)).left_0().w_full().flex().justify_center().child(appear(
+                    div().absolute().top(top).left_0().w_full().flex().justify_center().child(appear(
                         ("notice", text.len()),
                         div()
                             .max_w(px(520.))

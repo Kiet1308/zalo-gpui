@@ -291,7 +291,7 @@ impl Chat {
         if thread.kind == Kind::Group {
             model.read(cx).send(Cmd::Members(thread.id));
         }
-        let group = (thread.kind == Kind::Group).then(|| cx.new(|_| GroupPanel::new(model.clone(), thread.id)));
+        let group = (thread.kind == Kind::Group).then(|| cx.new(|cx| GroupPanel::new(model.clone(), thread.id, cx)));
         let kept = model.read(cx).drafts.get(&thread).map(|d| d.files.clone()).unwrap_or_default();
         let files = kept.into_iter().filter_map(|k| match k {
             Kept::File(path) | Kept::Folder(path) => Attach::file(path),
@@ -478,6 +478,10 @@ impl Chat {
             self.media = Some((panel, [sub, films]));
         }
         cx.notify();
+    }
+
+    pub fn watching(&self) -> bool {
+        self.video.is_some()
     }
 
     fn watch(&mut self, film: Film, window: &mut Window, cx: &mut Context<Self>) {

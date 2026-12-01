@@ -52,6 +52,9 @@ impl AddFriend {
                 }
             }),
             cx.subscribe(&model, |this, model, e: &Changed, cx| {
+                if let Changed::Lists = e {
+                    cx.notify();
+                }
                 let Changed::FoundPhone = e else { return };
                 if let Some((phone, who)) = &model.read(cx).found
                     && *phone == this.asked
@@ -141,8 +144,8 @@ impl Render for AddFriend {
                                         .child("Kết bạn")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             let text = this.message.read(cx).value().trim().to_owned();
+                                            // Stays open: it says so once the request is out.
                                             this.model.read(cx).send(Cmd::AddFriend(id, text));
-                                            cx.emit(Close);
                                         })),
                                 )
                             }),

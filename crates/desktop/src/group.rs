@@ -1,15 +1,15 @@
 //! Who is in a group, and what may be changed about it. A view of its own, so typing a message does not lay it out.
 
 use crate::{
-    model::Model,
+    model::{Changed, Model},
     picker::{Done, Picker, Purpose},
     shell::BAR,
     sidebar::{avatar, direct},
     theme::{appear, colors, icon, pt},
 };
 use gpui::{
-    AnyElement, Context, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, Subscription, Window,
-    anchored, deferred, div, point, prelude::*, px, uniform_list,
+    AnyElement, Context, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription,
+    Window, anchored, deferred, div, point, prelude::*, px, uniform_list,
 };
 use gpui_base::input::{Input, InputEvent, InputState};
 use zalo_core::{Cmd, Contact, GroupChange, Thread};
@@ -32,11 +32,23 @@ pub struct GroupPanel {
     menu: Option<(Point<Pixels>, u64)>,
     ask: Option<Ask>,
     rename: Option<(Entity<InputState>, Subscription)>,
+    /// The name in the field has been sent.
+    asked: bool,
     picker: Option<(Entity<Picker>, Subscription)>,
 }
 
 impl GroupPanel {
-    pub fn new(model: Entity<Model>, id: u64) -> Self {
+    pub fn new(model: Entity<Model>, id: u64, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&model, |this, _, e: &Changed, cx| {
+            let renamed = |this: &Self| {
+                this.rename.as_ref().is_some_and(|r| r.0.read(cx).value().trim() == this.title(cx).as_ref())
+            };
+            if matches!(e, Changed::Lists) && this.rename.is_some() && this.asked && renamed(this) {
+                this.rename = None;
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             model,
             id,
@@ -47,6 +59,7 @@ impl GroupPanel {
             menu: None,
             ask: None,
             rename: None,
+            asked: false,
             picker: None,
         }
     }
@@ -69,6 +82,10 @@ impl GroupPanel {
 
     fn me(&self, cx: &Context<Self>) -> u64 {
         self.model.read(cx).me.as_ref().map_or(0, |m| m.id)
+    }
+
+    fn title(&self, cx: &Context<Self>) -> SharedString {
+        self.model.read(cx).describe(Thread { kind: zalo_core::Kind::Group, id: self.id }).0
     }
 
     fn manages(&self, id: u64) -> bool {
@@ -102,8 +119,7 @@ impl GroupPanel {
     }
 
     fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let t = Thread { kind: zalo_core::Kind::Group, id: self.id };
-        let name = self.model.read(cx).describe(t).0;
+        let name = self.title(cx);
         let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
         input.update(cx, |i, cx| {
             let end = i.value().len();
@@ -113,13 +129,17 @@ impl GroupPanel {
         let sub = cx.subscribe(&input, |this, input, e: &InputEvent, cx| {
             if matches!(e, InputEvent::PressEnter { .. }) {
                 let name = input.read(cx).value().trim().to_owned();
-                if !name.is_empty() {
+                if name.is_empty() || name == this.title(cx).as_ref() {
+                    this.rename = None;
+                } else {
+                    // Open until the group is called that, so a failure costs nothing.
                     this.change(GroupChange::Rename(name), cx);
+                    this.asked = true;
                 }
-                this.rename = None;
                 cx.notify();
             }
         });
+        self.asked = false;
         self.rename = Some((input, sub));
         cx.notify();
     }
