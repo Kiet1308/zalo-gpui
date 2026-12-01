@@ -99,7 +99,16 @@ pub fn get_file(path: &std::path::Path, px: f32, window: &Window, cx: &mut App) 
         this.map.insert(key, Entry { state: State::Waiting(vec![view]), used: this.clock });
         let path = path.to_owned();
         cx.spawn(async move |this, cx| {
-            let decoded = cx.background_spawn(async move { decode(&std::fs::read(path).ok()?, side) }).await;
+            let read = async move {
+                // Any file can be attached, and most are no pictures.
+                let ext = path.extension()?.to_string_lossy().to_lowercase();
+                let picture = matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp");
+                if !picture || std::fs::metadata(&path).ok()?.len() > 32 << 20 {
+                    return None;
+                }
+                decode(&std::fs::read(path).ok()?, side)
+            };
+            let decoded = cx.background_spawn(read).await;
             this.update(cx, |this, cx| this.loaded(key, decoded, cx)).ok();
         })
         .detach();

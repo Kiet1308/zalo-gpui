@@ -7027,6 +7027,8 @@ dependencies = [
  "tokio-tungstenite",
  "url",
  "wasmi",
+ "windows 0.62.2",
+ "windows-future 0.3.2",
  "windows-sys 0.61.2",
 ]
 

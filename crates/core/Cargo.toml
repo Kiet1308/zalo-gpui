@@ -31,4 +31,16 @@ wasmi = { version = "2", default-features = false, features = ["std", "stable", 
 ruzstd = "0.9"
 
 [target.'cfg(windows)'.dependencies]
+# Encoding videos. The same version gpui uses.
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Graphics_Imaging",
+    "Media_Editing",
+    "Media_MediaProperties",
+    "Media_Transcoding",
+    "Storage",
+    "Storage_Search",
+    "Storage_Streams",
+] }
+windows-future = "0.3"
 windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }

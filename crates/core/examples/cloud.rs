@@ -1,5 +1,6 @@
 //! Tries sending for real, only ever to one's own "Cloud của tôi". Prints outcomes and times, never content.
-//! `cargo run --release --example cloud -- <data dir>` while the app is closed.
+//! `cargo run --release --example cloud -- <data dir> [video]...` while the app is closed. Given videos, it only
+//! sends those.
 
 use std::{
     collections::HashMap,
@@ -93,6 +94,9 @@ impl Run {
         match self.bodies.get(&id) {
             Some(Body::Photo { url, w, h, .. }) => format!("Photo {w}x{h} at {}", host(url)),
             Some(Body::File { url, size, .. }) => format!("File {size} bytes at {}", host(url)),
+            Some(Body::Video { url, thumb, w, h, secs }) => {
+                format!("Video {w}x{h}, {secs} s at {}, picture at {}", host(url), host(thumb))
+            }
             Some(b) => format!("{b:?}").split([' ', '{']).next().unwrap_or_default().to_owned(),
             None => "no echo".into(),
         }
@@ -169,6 +173,31 @@ fn main() {
         progress: 0,
     };
     let text = |s: &str| Cmd::SendText { thread: cloud, text: s.into(), quote: None, mentions: vec![] };
+
+    let videos: Vec<PathBuf> = std::env::args().skip(2).map(PathBuf::from).collect();
+    if !videos.is_empty() {
+        let mut last = vec![];
+        for v in &videos {
+            let size = std::fs::metadata(v).unwrap().len() / 1000;
+            last = r.send(&format!("video, {size} kB"), 1, 180, Cmd::SendVideos(cloud, vec![v.clone()]));
+            println!("    echo: {}", last.first().map_or("none".into(), |id| r.echo(*id)));
+        }
+        if let Some(Body::Video { url, .. }) = last.first().and_then(|id| r.bodies.get(id)).cloned() {
+            r.engine.send(Cmd::Download { url: url.clone(), name: "zalo-gpui-thu.mp4".into(), open: false });
+            r.until(Duration::from_secs(60), |r| r.saved.contains_key(&url) || !r.notices.is_empty());
+            let size = r.saved.get(&url).map(|p| std::fs::metadata(p).unwrap().len() / 1000);
+            println!("download it again: {size:?} kB, {:?}", r.notices);
+            r.saved.get(&url).map(std::fs::remove_file);
+            r.notices.clear();
+        }
+        if let Some(id) = last.first().copied() {
+            let fw = r.send("forward a video", 1, 60, Cmd::Forward { from: cloud, id, to: vec![cloud] });
+            println!("    echo: {}", fw.first().map_or("none".into(), |id| r.echo(*id)));
+            order_recall(&mut r, "recall the forwarded video", &fw);
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
+        return;
+    }
 
     let first = r.send("text", 1, 20, text("[zalo-gpui] thử gửi chữ"));
     println!("    echo: {}", r.echo(first[0]));

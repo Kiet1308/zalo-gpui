@@ -180,7 +180,12 @@ pub struct Draft {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Kept {
     File(PathBuf),
-    Text { name: SharedString, text: SharedString },
+    /// A video to be sent as a file.
+    Plain(PathBuf),
+    Text {
+        name: SharedString,
+        text: SharedString,
+    },
 }
 
 impl Draft {

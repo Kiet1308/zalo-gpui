@@ -25,7 +25,9 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use zalo_core::{Body, Cmd, Contact, Kind, Message, REACTIONS, Status, Sticker, Thread, reaction_emoji};
+use zalo_core::{
+    Body, Cmd, Contact, Kind, Message, REACTIONS, Status, Sticker, Thread, reaction_emoji, video::is_video,
+};
 
 /// Faces, hands, hearts, animals and nature, food, things, signs.
 const EMOJI: &str = "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😙 😚 😋 😛 😝 😜 🤪 🤨 🧐 🤓 😎 🤩 🥳 😏 😒 😞 \
@@ -86,6 +88,12 @@ struct Finder {
 
 enum Attach {
     File(PathBuf, u64),
+    /// Plays inside the conversation, unless it is wanted as a file.
+    Video {
+        path: PathBuf,
+        size: u64,
+        plain: bool,
+    },
     /// Text that goes out as a file, under an editable name.
     Text {
         text: SharedString,
@@ -101,7 +109,10 @@ enum Attach {
 impl Attach {
     fn file(path: PathBuf) -> Option<Self> {
         let size = std::fs::metadata(&path).ok().filter(|m| m.is_file())?.len();
-        Some(Attach::File(path, size))
+        Some(match is_video(&path) {
+            true => Attach::Video { path, size, plain: false },
+            false => Attach::File(path, size),
+        })
     }
 
     fn text(text: SharedString, name: SharedString, window: &mut Window, cx: &mut Context<Chat>) -> Self {
@@ -264,6 +275,10 @@ impl Chat {
         let kept = model.read(cx).drafts.get(&thread).map(|d| d.files.clone()).unwrap_or_default();
         let files = kept.into_iter().filter_map(|k| match k {
             Kept::File(path) => Attach::file(path),
+            Kept::Plain(path) => Attach::file(path).map(|f| match f {
+                Attach::Video { path, size, .. } => Attach::Video { path, size, plain: true },
+                f => f,
+            }),
             Kept::Text { name, text } => Some(Attach::text(text, name, window, cx)),
         });
         let files = files.collect();
@@ -791,10 +806,11 @@ impl Chat {
             self.send_when_ready = true;
             return;
         }
-        let mut paths = vec![];
+        let (mut paths, mut videos) = (vec![], vec![]);
         for f in &self.files {
             match f {
-                Attach::File(p, _) => paths.push(p.clone()),
+                Attach::File(p, _) | Attach::Video { path: p, plain: true, .. } => paths.push(p.clone()),
+                Attach::Video { path, .. } => videos.push(path.clone()),
                 Attach::Text { text, name, .. } => {
                     let name = text::file_name(&name.read(cx).value());
                     match write_temp(&name, text.as_bytes()) {
@@ -808,6 +824,9 @@ impl Chat {
         self.files.clear();
         if !paths.is_empty() {
             self.cmd(Cmd::SendFiles(self.thread, paths), cx);
+        }
+        if !videos.is_empty() {
+            self.cmd(Cmd::SendVideos(self.thread, videos), cx);
         }
         if !text.is_empty() {
             let names: Vec<_> = self.members.iter().map(|m| (m.id, m.name.clone())).collect();
@@ -847,7 +866,8 @@ impl Chat {
             return;
         }
         let files = self.files.iter().filter_map(|f| match f {
-            Attach::File(p, _) => Some(Kept::File(p.clone())),
+            Attach::File(p, _) | Attach::Video { path: p, plain: false, .. } => Some(Kept::File(p.clone())),
+            Attach::Video { path, .. } => Some(Kept::Plain(path.clone())),
             Attach::Text { text, name, .. } => Some(Kept::Text { name: name.read(cx).value(), text: text.clone() }),
             Attach::Busy(_) => None,
         });
@@ -1353,6 +1373,33 @@ impl Chat {
                             .into_any_element()
                     }
                 },
+                Attach::Video { path, size, plain } => {
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let other = if *plain { "Gửi dạng video" } else { "Gửi dạng tệp" };
+                    card()
+                        .child(icon(if *plain { "file" } else { "film" }, 24., c.accent))
+                        .child(
+                            div().max_w(px(200.)).child(div().truncate().child(name)).child(
+                                div().flex().gap_2().text_color(c.muted).child(text::size(*size)).child(
+                                    div()
+                                        .id(("as-file", i))
+                                        .text_color(c.accent)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(Attach::Video { plain, .. }) = this.files.get_mut(i) {
+                                                *plain = !*plain;
+                                            }
+                                            this.keep(cx);
+                                            this.focus(window, cx);
+                                            cx.notify();
+                                        }))
+                                        .child(other),
+                                ),
+                            ),
+                        )
+                        .child(remove)
+                        .into_any_element()
+                }
                 Attach::Text { length, lines, name, .. } => {
                     let about = format!("{length} ký tự, {lines} dòng");
                     card()

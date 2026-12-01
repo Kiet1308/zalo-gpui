@@ -5,7 +5,7 @@ use crate::{
     http::{Client, open},
     id_of, int_of,
     login::Account,
-    now_ms, str_of, unwrap_json,
+    now_ms, str_of, unwrap_json, video,
 };
 use reqwest::multipart::{Form, Part};
 use serde_json::{Map, Value, json};
@@ -428,11 +428,34 @@ impl Api {
         Ok(id_of(&self.post("file", &path, Value::Object(up.params)).await?["msgId"]))
     }
 
+    /// Sends an uploaded video so that it plays inside the conversation. `thumb` is an uploaded picture.
+    pub async fn send_video(
+        &self,
+        t: Thread,
+        cli: u64,
+        url: &str,
+        thumb: &str,
+        size: u64,
+        v: &video::Info,
+    ) -> Result<u64> {
+        let info = json!({ "videoUrl": url, "thumbUrl": thumb, "duration": v.ms, "width": v.w, "height": v.h,
+            "fileSize": size, "title": "", "properties": { "color": -1, "size": -1, "type": 1003, "subType": 0,
+            "ext": { "sSrcType": -1, "sSrcStr": "", "msg_warning_type": 0 } } });
+        let p = json!({ "ttl": 0, "zsource": 704, "msgType": 5, "clientId": cli.to_string(),
+            "msgInfo": info.to_string(), "imei": &*self.client.imei });
+        self.forward_media(t, p).await
+    }
+
     /// Sends an uploaded recording as a voice message.
     pub async fn send_voice(&self, t: Thread, cli: u64, url: &str, size: u64) -> Result<u64> {
         let info = json!({ "voiceUrl": url, "m4aUrl": url, "fileSize": size });
-        let mut p = json!({ "ttl": 0, "zsource": -1, "msgType": 3, "clientId": cli.to_string(),
+        let p = json!({ "ttl": 0, "zsource": -1, "msgType": 3, "clientId": cli.to_string(),
             "msgInfo": info.to_string(), "imei": &*self.client.imei });
+        self.forward_media(t, p).await
+    }
+
+    /// A new message around something the server already has.
+    async fn forward_media(&self, t: Thread, mut p: Value) -> Result<u64> {
         let path = if t.kind == Kind::Group {
             p["grid"] = t.id.to_string().into();
             p["visibility"] = 0.into();

@@ -12,6 +12,7 @@ use crate::{
     store::Store,
     str_of, sync, unwrap_json,
     vault::{self, Session},
+    video,
 };
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -91,6 +92,8 @@ pub enum Cmd {
         id: u64,
         to: Vec<Thread>,
     },
+    /// Videos that play inside the conversation.
+    SendVideos(Thread, Vec<PathBuf>),
     /// A recording and its length in milliseconds.
     SendVoice(Thread, PathBuf, u32),
     Requests,
@@ -1465,6 +1468,7 @@ impl Ctx {
                 Ok(())
             }
             Cmd::Forward { from, id, to } => self.forward(from, id, to).await,
+            Cmd::SendVideos(t, files) => self.send_videos(t, files).await,
             Cmd::SendVoice(t, path, ms) => self.send_voice(t, path, ms).await,
             Cmd::Requests => {
                 let list = self.need_api()?.requests().await?;
@@ -1679,6 +1683,14 @@ impl Ctx {
                 self.emit(Event::Discarded { thread: t, cli });
                 self.send_voice(t, path, ms).await
             }
+            Body::Video { url, .. } => {
+                let Some(path) = self.store.own_file(&url).filter(|p| p.is_file()) else {
+                    return Err(Error::Other("Hãy chọn lại video để gửi".into()));
+                };
+                self.store.discard(t, cli)?;
+                self.emit(Event::Discarded { thread: t, cli });
+                self.send_videos(t, vec![path]).await
+            }
             Body::Photo { url, .. } | Body::File { url, .. } => {
                 let Some(path) = self.store.own_file(&url).filter(|p| p.is_file()) else {
                     return Err(Error::Other("Hãy chọn lại tệp để gửi".into()));
@@ -1706,7 +1718,6 @@ impl Ctx {
                 let url = if url.is_empty() { thumb } else { url };
                 Some((url, format!("anh-{id}.{}", photo_ext(url))))
             }
-            Body::Video { url, .. } => Some((url, format!("video-{id}.mp4"))),
             Body::File { url, name, .. } => Some((url, name.clone())),
             _ => None,
         };
@@ -1726,6 +1737,9 @@ impl Ctx {
             }
             if let Body::Voice { url, ms } = &m.body {
                 results.push(self.forward_voice(t, url, *ms).await);
+            }
+            if let Body::Video { url, thumb, w, h, secs } = &m.body {
+                results.push(self.forward_video(t, url, thumb, (*w, *h), *secs).await);
             }
             if let Body::Sticker { id, cate, kind } = m.body {
                 let url = self.store.sticker(id).unwrap_or_default();
@@ -1753,6 +1767,21 @@ impl Ctx {
         self.settle(t, cli, res)
     }
 
+    /// The server has it already, so nothing is uploaded again.
+    async fn forward_video(&self, t: Thread, url: &str, thumb: &str, (w, h): (u32, u32), secs: u32) -> Result<()> {
+        if let Some(path) = self.store.own_file(url) {
+            return self.send_videos(t, vec![path]).await;
+        }
+        let body = Body::Video { url: url.to_owned(), thumb: thumb.to_owned(), w, h, secs };
+        let cli = self.pending(t, body, "chat.video.msg", None)?;
+        let v = video::Info { w, h, ms: secs * 1000, thumb: PathBuf::new() };
+        let res = match self.api_soon().await {
+            Ok(api) => api.send_video(t, cli, url, thumb, 0, &v).await,
+            Err(e) => Err(e),
+        };
+        self.settle(t, cli, res)
+    }
+
     /// A file on disk with what a message links to, for sending it again.
     async fn local_copy(&self, url: &str, name: &str) -> Result<PathBuf> {
         if let Some(path) = self.store.own_file(url).filter(|p| p.is_file()) {
@@ -1766,6 +1795,82 @@ impl Ctx {
         let source = source.ok_or_else(|| Error::Other("Tệp nằm ngoài máy chủ Zalo".into()))?;
         let dir = std::env::temp_dir().join("zalo-gpui").join(format!("fw-{}", self.next_cli()));
         download::save(&self.media, source, &dir, name, |_, _| {}).await
+    }
+
+    async fn send_videos(&self, t: Thread, files: Vec<PathBuf>) -> Result<()> {
+        let local = |p: &Path| -> Result<String> {
+            let url = format!("local:{}", self.next_cli());
+            self.store.set(&url, &p.to_string_lossy())?;
+            Ok(url)
+        };
+        // Everything shows up at once, then goes out one by one.
+        let (mut queue, mut unread) = (vec![], vec![]);
+        for path in files {
+            let dir = std::env::temp_dir().join("zalo-gpui").join(format!("video-{}", self.next_cli()));
+            std::fs::create_dir_all(&dir)?;
+            let (file, pic) = (path.clone(), dir.join("thumb.jpg"));
+            let looked = tokio::task::spawn_blocking(move || video::look(&file, &pic)).await;
+            match looked.unwrap_or_else(|_| Err(Error::Other("video worker".into()))) {
+                Ok(v) => {
+                    let (url, thumb) = (local(&path)?, local(&v.thumb)?);
+                    let body = Body::Video { url: url.clone(), thumb, w: v.w, h: v.h, secs: v.ms / 1000 };
+                    queue.push((self.pending(t, body, "chat.video.msg", None)?, url, path, dir, v));
+                }
+                // Windows has no decoder for it; the receiver may have one.
+                Err(e) => {
+                    quiet(&e);
+                    unread.push(path);
+                }
+            }
+        }
+        let mut failed = None;
+        for (cli, url, path, dir, v) in queue {
+            let res = self.upload_video(t, cli, &url, &path, &dir, &v).await;
+            let _ = std::fs::remove_file(dir.join("video.mp4"));
+            self.emit(Event::Stopped(url));
+            failed = self.settle(t, cli, res).err().or(failed);
+        }
+        if !unread.is_empty() {
+            self.emit(Event::Notice("Windows không giải mã được video này (có thể là HEVC), nên gửi dạng tệp".into()));
+            failed = self.send_files(t, unread).await.err().or(failed);
+        }
+        failed.map_or(Ok(()), Err)
+    }
+
+    /// Encodes when needed, uploads and sends. Progress runs twice: once for each of the long steps.
+    async fn upload_video(
+        &self,
+        t: Thread,
+        cli: u64,
+        url: &str,
+        path: &Path,
+        dir: &Path,
+        info: &video::Info,
+    ) -> Result<u64> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (source, to, look) = (path.to_owned(), dir.to_owned(), info.clone());
+        let mut work =
+            tokio::task::spawn_blocking(move || video::playable(&source, &look, &to, move |part| _ = tx.send(part)));
+        let file = loop {
+            tokio::select! {
+                done = &mut work => break done.unwrap_or_else(|_| Err(Error::Other("video worker".into())))?,
+                Some(part) = rx.recv() => {
+                    let done = (part * 1000.) as u64;
+                    self.emit(Event::Transfer { url: url.to_owned(), done, total: 1000 });
+                }
+            }
+        };
+        let api = self.api_soon().await?;
+        let pic = api.upload(t, self.next_cli(), &info.thumb, None, |_, _| {}).await?;
+        let pic = ["thumbUrl", "rawUrl", "hdUrl"].iter().filter_map(|k| pic.params.get(*k)).map(str_of);
+        let pic = pic.into_iter().find(|u| !u.is_empty()).unwrap_or_default();
+        let size = std::fs::metadata(&file)?.len();
+        let up = self.upload(t, cli, url, &file, None).await?;
+        let link = up.params.get("fileUrl").map(str_of).unwrap_or_default();
+        if link.is_empty() {
+            return Err(Error::Other("Máy chủ không nhận video".into()));
+        }
+        api.send_video(t, cli, &link, &pic, size, info).await
     }
 
     async fn send_voice(&self, t: Thread, path: PathBuf, ms: u32) -> Result<()> {
