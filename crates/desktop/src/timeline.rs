@@ -848,7 +848,7 @@ impl Timeline {
                 let film = Film {
                     url: url.clone(),
                     thumb: thumb.clone(),
-                    name: format!("{}, {}", it.m.from_name, text::day_label(it.m.ts)),
+                    name: format!("Video, {}", text::day_label(it.m.ts)),
                     w: *w,
                     h: *h,
                 };

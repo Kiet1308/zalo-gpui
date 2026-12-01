@@ -93,7 +93,7 @@ impl MediaPanel {
         let (src, video) = match &m.body {
             Body::Photo { url, thumb, .. } => (if thumb.is_empty() { url } else { thumb }.clone(), None),
             Body::Video { url, thumb, w, h, .. } => {
-                let name = format!("{}, {}", m.from_name, text::day_label(m.ts));
+                let name = format!("Video, {}", text::day_label(m.ts));
                 let film = Film { url: url.clone(), thumb: thumb.clone(), name, w: *w, h: *h };
                 (thumb.clone(), Some(film))
             }

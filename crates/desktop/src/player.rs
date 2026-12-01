@@ -72,11 +72,12 @@ impl VideoView {
     pub fn new(model: Entity<Model>, film: Film, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let tick = cx.spawn(async move |this, cx| {
+        let tick = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(250)).await;
-                let alive = this.update(cx, |this, cx| {
+                let alive = this.update_in(cx, |this, window, cx| {
                     if this.playing {
+                        this.attach(window);
                         cx.notify();
                     }
                 });
@@ -181,15 +182,13 @@ impl VideoView {
 
     fn event(&mut self, e: sys::Event, window: &mut Window, cx: &mut Context<Self>) {
         match e {
-            sys::Event::Known => {
-                let hwnd = settings::hwnd(window);
-                let (Some(p), Some(hwnd)) = (&mut self.player, hwnd) else { return };
-                let Some(size) = p.size().filter(|_| p.attach(hwnd)) else { return self.broken(window, cx) };
-                self.size = size;
-            }
+            sys::Event::Known => match self.player.as_ref().and_then(|p| p.size()) {
+                Some(size) => self.size = size,
+                None => return self.broken(window, cx),
+            },
             sys::Event::Shown => {
                 self.stage = Stage::Running;
-                (self.shown, self.waiting) = (true, false);
+                self.waiting = false;
             }
             sys::Event::Playing => (self.playing, self.waiting, self.ended) = (true, false, false),
             sys::Event::Paused => self.playing = false,
@@ -197,7 +196,15 @@ impl VideoView {
             sys::Event::Ended => (self.playing, self.ended) = (false, true),
             sys::Event::Failed => return self.broken(window, cx),
         }
+        self.attach(window);
         cx.notify();
+    }
+
+    /// Puts the picture into the window as soon as there is one.
+    fn attach(&mut self, window: &Window) {
+        if let (false, Some(p), Some(hwnd)) = (self.shown, &mut self.player, settings::hwnd(window)) {
+            self.shown = p.attach(hwnd);
+        }
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
@@ -629,7 +636,6 @@ mod sys {
                 let factory: IMFMediaEngineClassFactory =
                     CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
                 let engine: IMFMediaEngineEx = factory.CreateInstance(0, &how)?.cast()?;
-                engine.EnableWindowlessSwapchainMode(true)?;
                 engine.SetAutoPlay(false)?;
                 engine.SetSource(&BSTR::from(source))?;
                 Ok(Self { engine, d3d, _manager: manager, screen: None, at: RECT::default() })
@@ -641,7 +647,12 @@ mod sys {
             let attach = || -> Result<Screen> {
                 // SAFETY: the window belongs to this program and outlives the layer.
                 unsafe {
+                    // Only possible once the size is known.
+                    self.engine.EnableWindowlessSwapchainMode(true)?;
                     let handle: HANDLE = self.engine.GetVideoSwapchainHandle()?;
+                    if handle.is_invalid() {
+                        return Err(windows::core::Error::empty());
+                    }
                     let dxgi: IDXGIDevice = self.d3d.cast()?;
                     let device: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
                     let target = device.CreateTargetForHwnd(HWND(hwnd), true)?;
