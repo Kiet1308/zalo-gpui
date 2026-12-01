@@ -13,6 +13,7 @@ pub struct Close;
 
 enum Found {
     Nothing,
+    Short,
     Searching,
     Nobody,
     Person(Contact),
@@ -40,8 +41,14 @@ impl AddFriend {
         let message = cx.new(|cx| InputState::new(window, cx).default_value(hello));
         let subs = [
             cx.subscribe(&phone, |this, _, e: &InputEvent, cx| {
-                if matches!(e, InputEvent::PressEnter { .. }) {
-                    this.search(cx);
+                match e {
+                    InputEvent::PressEnter { .. } => this.search(cx),
+                    // Nobody must get asked because of a number that is no longer there.
+                    InputEvent::Change => {
+                        this.found = Found::Nothing;
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             }),
             cx.subscribe(&model, |this, model, e: &Changed, cx| {
@@ -60,7 +67,8 @@ impl AddFriend {
     fn search(&mut self, cx: &mut Context<Self>) {
         let phone = self.phone.read(cx).value().trim().to_owned();
         if phone.chars().filter(char::is_ascii_digit).count() < 8 {
-            return;
+            self.found = Found::Short;
+            return cx.notify();
         }
         self.found = Found::Searching;
         self.asked = phone.clone();
@@ -77,12 +85,21 @@ impl Render for AddFriend {
         let field = || div().h(px(36.)).px_3().flex().items_center().rounded_full().bg(c.bg);
         let result = match &self.found {
             Found::Nothing => div(),
+            Found::Short => div().text_color(c.muted).child("Số điện thoại còn thiếu chữ số."),
             Found::Searching => div().text_color(c.muted).child("Đang tìm…"),
             Found::Nobody => div().text_color(c.muted).child("Không có tài khoản nào, hoặc họ không cho tìm bằng số."),
             Found::Person(who) => {
                 let (t, id) = (direct(who), who.id);
                 let friend = self.model.read(cx).person(t).is_some();
                 let me = self.model.read(cx).me.as_ref().is_some_and(|m| m.id == id);
+                let pending = self.model.read(cx).requests.iter().find(|r| r.who.id == id).map(|r| r.sent);
+                let about = match pending {
+                    _ if friend => "Đã là bạn bè",
+                    Some(true) => "Đã gửi lời mời, đang chờ họ đồng ý",
+                    Some(false) => "Đã gửi lời mời cho bạn, xem trong mục Lời mời",
+                    None => "",
+                };
+                let ask = !friend && !me && pending.is_none();
                 div()
                     .flex()
                     .flex_col()
@@ -97,12 +114,12 @@ impl Render for AddFriend {
                                 div()
                                     .min_w_0()
                                     .child(div().truncate().font_weight(FontWeight::MEDIUM).child(who.name.clone()))
-                                    .when(friend, |d| {
-                                        d.child(div().text_size(pt(12.)).text_color(c.muted).child("Đã là bạn bè"))
+                                    .when(!about.is_empty(), |d| {
+                                        d.child(div().text_size(pt(12.)).text_color(c.muted).child(about))
                                     }),
                             ),
                     )
-                    .when(!friend && !me, |d| d.child(field().child(Input::new(&self.message))))
+                    .when(ask, |d| d.child(field().child(Input::new(&self.message))))
                     .child(
                         div()
                             .flex()
@@ -110,11 +127,13 @@ impl Render for AddFriend {
                             .gap_2()
                             .child(button("friend-chat").bg(c.bg).child("Nhắn tin").on_click(cx.listener(
                                 move |this, _, _, cx| {
-                                    this.model.update(cx, |m, cx| m.select(t, cx));
+                                    if let Found::Person(who) = &this.found {
+                                        this.model.update(cx, |m, cx| m.write_to(who, cx));
+                                    }
                                     cx.emit(Close);
                                 },
                             )))
-                            .when(!friend && !me, |d| {
+                            .when(ask, |d| {
                                 d.child(
                                     button("friend-ask")
                                         .bg(c.accent)

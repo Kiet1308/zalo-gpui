@@ -1,8 +1,11 @@
 //! Voice messages: playing and recording, with the codecs Windows brings along. Nothing is loaded until it is used.
 
-use gpui::{App, Context, Entity, Global, Task, prelude::*};
-use std::{rc::Rc, time::Duration};
-use zalo_core::Engine;
+use gpui::{App, Context, Entity, EventEmitter, Global, Task, prelude::*};
+use std::{
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use zalo_core::{Cmd, Engine};
 
 /// Longest recording.
 pub const LONGEST: Duration = Duration::from_secs(300);
@@ -22,6 +25,8 @@ struct Now {
     /// `None` while the file is on its way.
     player: Option<sys::Player>,
     status: Status,
+    /// Since when it should be playing.
+    since: Instant,
     _work: Task<()>,
 }
 
@@ -31,6 +36,10 @@ pub struct Audio {
     now: Option<Now>,
     rate: usize,
 }
+
+/// A message that cannot be played.
+pub struct Failed;
+impl EventEmitter<Failed> for Audio {}
 
 pub struct AudioHandle(pub Entity<Audio>);
 impl Global for AudioHandle {}
@@ -69,7 +78,7 @@ impl Audio {
         });
         let total = Duration::from_millis(ms as u64);
         let status = Status { loading: true, playing: false, at: Duration::ZERO, total, rate: RATES[self.rate] };
-        self.now = Some(Now { url: url.to_owned(), player: None, status, _work: work });
+        self.now = Some(Now { url: url.to_owned(), player: None, status, since: Instant::now(), _work: work });
         cx.notify();
     }
 
@@ -80,10 +89,14 @@ impl Audio {
                 p.set_rate(n.status.rate);
                 p.play(true);
                 n.player = Some(p);
+                n.since = Instant::now();
                 (n.status.loading, n.status.playing) = (false, true);
                 n._work = Self::watch(cx);
             }
-            None => self.now = None,
+            None => {
+                self.now = None;
+                cx.emit(Failed);
+            }
         }
         cx.notify();
     }
@@ -103,8 +116,14 @@ impl Audio {
     fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(n) = &mut self.now else { return false };
         let Some(p) = &n.player else { return false };
-        (n.status.at, n.status.total) = p.position().unwrap_or((n.status.at, n.status.total));
-        if p.ended() {
+        let position = p.position();
+        (n.status.at, n.status.total) = position.unwrap_or((n.status.at, n.status.total));
+        if position.is_none() && n.since.elapsed() > Duration::from_secs(5) {
+            // Damaged; the copy on disk would be as well next time.
+            self.engine.send(Cmd::Forget(std::mem::take(&mut n.url)));
+            self.now = None;
+            cx.emit(Failed);
+        } else if p.ended() {
             // Lets go of the decoder and its threads.
             self.now = None;
         }

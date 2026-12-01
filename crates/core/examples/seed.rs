@@ -1,7 +1,11 @@
 //! Fills a folder with made-up data for `zalo-gpui --offline <dir>`: `cargo run --release --example seed -- <dir>`
 
 use std::path::Path;
-use zalo_core::{Body, Contact, Kind, Message, Quote, Status, Thread, crypto::md5_hex, store::Store};
+use zalo_core::{
+    Body, Contact, Kind, Message, Quote, Status, Thread,
+    crypto::md5_hex,
+    store::{Flag, Store},
+};
 
 const ME: u64 = 1;
 const FIRST: [&str; 8] = ["Nguyễn", "Trần", "Lê", "Phạm", "Hoàng", "Đặng", "Bùi", "Vũ"];
@@ -105,7 +109,7 @@ fn main() {
                 .unwrap();
         }
     }
-    store.set_pinned(&[Thread { kind: Kind::User, id: 1003 }]).unwrap();
+    store.flag(Thread { kind: Kind::User, id: 1003 }, Flag::Pinned, 1).unwrap();
     println!("{} tin nhắn", id - 10_000_000);
 }
 

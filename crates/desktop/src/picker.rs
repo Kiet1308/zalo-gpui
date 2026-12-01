@@ -12,7 +12,7 @@ use gpui::{
 };
 use gpui_base::{
     Scrollbar,
-    input::{Input, InputEvent, InputState},
+    input::{Input, InputEvent, InputState, MoveDown, MoveUp},
 };
 use std::collections::HashSet;
 use zalo_core::Thread;
@@ -44,8 +44,12 @@ pub struct Picker {
     query: Entity<InputState>,
     items: Vec<Thread>,
     picked: Vec<Thread>,
+    /// The row the keyboard is on.
+    at: usize,
+    /// Under way; nothing can be changed.
+    busy: bool,
     scroll: UniformListScrollHandle,
-    _sub: Subscription,
+    _subs: [Subscription; 2],
 }
 
 impl EventEmitter<Done> for Picker {}
@@ -61,23 +65,33 @@ impl Picker {
             })
         });
         query.update(cx, |q, cx| q.focus(window, cx));
-        let sub = cx.subscribe(&query, |this, _, e: &InputEvent, cx| match e {
+        let sub = cx.subscribe_in(&query, window, |this, _, e: &InputEvent, window, cx| match e {
             InputEvent::Change => {
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 this.rebuild(cx);
             }
-            // Enter takes the first match, so a name and two presses are enough.
+            // Enter takes the match and clears the field, so a name and two presses are enough.
             InputEvent::PressEnter { .. } => {
                 if this.query.read(cx).value().trim().is_empty() && !this.picked.is_empty() {
                     this.done(cx);
-                } else if let Some(t) = this.items.first().copied() {
+                } else if let Some(t) = this.items.get(this.at).copied() {
                     this.toggle(t, cx);
+                    this.query.update(cx, |q, cx| q.set_value("", window, cx));
+                    this.rebuild(cx);
                 }
             }
             _ => {}
         });
+        let next = query.clone();
+        let named = cx.subscribe_in(&name, window, move |_, _, e: &InputEvent, window, cx| {
+            if matches!(e, InputEvent::PressEnter { .. }) {
+                next.update(cx, |q, cx| q.focus(window, cx));
+            }
+        });
         let scroll = UniformListScrollHandle::new();
-        let mut this = Self { model, purpose, name, query, items: vec![], picked: vec![], scroll, _sub: sub };
+        let (items, picked) = (vec![], vec![]);
+        let subs = [sub, named];
+        let mut this = Self { model, purpose, name, query, items, picked, at: 0, busy: false, scroll, _subs: subs };
         this.rebuild(cx);
         this
     }
@@ -85,11 +99,30 @@ impl Picker {
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         let query = text::fold(self.query.read(cx).value().trim());
         self.items = candidates(self.model.read(cx), &query, self.purpose.friends.as_ref());
+        self.at = 0;
+        // Who is chosen already comes first, to be seen and taken back.
+        if query.is_empty() {
+            let picked = &self.picked;
+            self.items.retain(|t| !picked.contains(t));
+            self.items.splice(0..0, picked.iter().copied());
+        }
+        cx.notify();
+    }
+
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.busy = busy;
+        cx.notify();
+    }
+
+    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        self.at = self.at.saturating_add_signed(by).min(self.items.len().saturating_sub(1));
+        self.scroll.scroll_to_item(self.at, ScrollStrategy::Nearest);
+        cx.stop_propagation();
         cx.notify();
     }
 
     fn done(&self, cx: &mut Context<Self>) {
-        if self.picked.len() >= self.purpose.least {
+        if !self.busy && self.picked.len() >= self.purpose.least {
             cx.emit(Done::Pick(self.picked.clone(), self.name.read(cx).value().trim().to_owned()));
         }
     }
@@ -119,6 +152,7 @@ impl Picker {
             .gap_3()
             .cursor_pointer()
             .when(on, |d| d.bg(c.selected))
+            .when(!on && ix == self.at, |d| d.bg(c.hover))
             .when(!on, |d| d.hover(|s| s.bg(c.hover)))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(t, cx)))
             .child(avatar(&pic, &title, 34., &c, window, cx))
@@ -148,9 +182,15 @@ impl Render for Picker {
             let m = self.model.read(cx);
             self.picked.iter().map(|t| m.describe(*t).0.to_string()).collect::<Vec<_>>().join(", ")
         };
-        let most = self.purpose.most;
-        let chosen = if n == 0 { format!("Chọn tối đa {most}") } else { names(cx) };
-        let enough = n >= self.purpose.least;
+        let (least, most) = (self.purpose.least, self.purpose.most);
+        let chosen = match n {
+            _ if self.busy => "Đang tạo…".to_owned(),
+            _ if n < least && least > 1 => format!("Chọn ít nhất {least} người, đã chọn {n}"),
+            0 => format!("Chọn tối đa {most}"),
+            _ if n == most => format!("Đã đủ {most}: {}", names(cx)),
+            _ => names(cx),
+        };
+        let enough = n >= least && !self.busy;
         let button =
             |id: &'static str| div().id(id).px_4().py(px(7.)).rounded_lg().cursor_pointer().hover(|s| s.opacity(0.88));
         let card = div()
@@ -178,7 +218,18 @@ impl Render for Picker {
                 let field = div().h(px(34.)).px_3().flex().items_center().rounded_full().bg(c.bg);
                 d.child(field.child(Input::new(&self.name)))
             })
-            .child(div().h(px(34.)).px_3().flex().items_center().rounded_full().bg(c.bg).child(Input::new(&self.query)))
+            .child(
+                div()
+                    .h(px(34.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .bg(c.bg)
+                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
+                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
+                    .child(Input::new(&self.query)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -195,6 +246,18 @@ impl Render for Picker {
                         .track_scroll(&self.scroll)
                         .size_full(),
                     )
+                    .when(self.items.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top_4()
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .text_color(c.muted)
+                                .child("Không có ai"),
+                        )
+                    })
                     .child(Scrollbar::vertical(&self.scroll)),
             )
             .child(
@@ -230,7 +293,12 @@ impl Render for Picker {
             .flex()
             .items_center()
             .justify_center()
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(Done::Cancel)))
+            // A slip of the mouse must not cost what has been chosen.
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.picked.is_empty() {
+                    cx.emit(Done::Cancel);
+                }
+            }))
             .child(appear("forward-in", card))
     }
 }

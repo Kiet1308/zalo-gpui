@@ -4,7 +4,7 @@ use crate::{
     images, text,
     update::{self, Release},
 };
-use gpui::{App, AppContext, Context, EventEmitter, RenderImage, SharedString, SystemNotification, Task};
+use gpui::{App, AppContext, Context, EventEmitter, RenderImage, SharedString, Task};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -56,7 +56,8 @@ pub struct Hit {
 pub enum ChatEvent {
     Page {
         msgs: Vec<Message>,
-        older: bool,
+        /// The position these come before; none for the newest.
+        before: Option<(i64, u64)>,
         end: bool,
     },
     /// More at the end of a view that does not reach it.
@@ -112,6 +113,8 @@ pub enum Changed {
     /// A phone number was looked up.
     FoundPhone,
     Dialog(Dialog),
+    /// A group was made, or could not be.
+    Created(Option<Thread>),
     Select(Thread),
     /// Keyboard commands, handled by the window.
     Dismiss,
@@ -168,6 +171,8 @@ fn runs(path: &Path) -> bool {
 pub enum Dialog {
     NewGroup,
     AddFriend,
+    /// Makes the PIN that hidden conversations need, then hides this one.
+    Pin(Thread),
 }
 
 /// What was being written in a conversation and has not been sent.
@@ -175,6 +180,9 @@ pub enum Dialog {
 pub struct Draft {
     pub text: SharedString,
     pub files: Vec<Kept>,
+    /// Message being answered.
+    #[serde(default)]
+    pub reply: u64,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -182,6 +190,8 @@ pub enum Kept {
     File(PathBuf),
     /// A video to be sent as a file.
     Plain(PathBuf),
+    /// A recording and its length in milliseconds.
+    Voice(PathBuf, u32),
     Text {
         name: SharedString,
         text: SharedString,
@@ -202,21 +212,35 @@ impl Draft {
     }
 }
 
-fn load_drafts(path: &Path) -> HashMap<Thread, Draft> {
-    let text = std::fs::read(path).unwrap_or_default();
-    let saved: HashMap<String, Draft> = serde_json::from_slice(&text).unwrap_or_default();
-    saved.into_iter().filter_map(|(tag, d)| Some((thread_of_tag(&tag)?, d))).collect()
+/// Whose drafts these are, and the drafts.
+#[derive(Default, Serialize, Deserialize)]
+struct SavedDrafts {
+    account: u64,
+    drafts: HashMap<String, Draft>,
 }
 
-fn save_drafts(path: &Path, drafts: &HashMap<Thread, Draft>) -> std::io::Result<()> {
+fn load_drafts(path: &Path) -> (u64, HashMap<Thread, Draft>) {
+    let text = std::fs::read(path).unwrap_or_default();
+    let saved: SavedDrafts = serde_json::from_slice(&text).unwrap_or_else(|_| SavedDrafts {
+        // Written before accounts were told apart.
+        drafts: serde_json::from_slice(&text).unwrap_or_default(),
+        account: 0,
+    });
+    (saved.account, saved.drafts.into_iter().filter_map(|(tag, d)| Some((thread_of_tag(&tag)?, d))).collect())
+}
+
+fn save_drafts(path: &Path, account: u64, drafts: &HashMap<Thread, Draft>) -> std::io::Result<()> {
     if drafts.is_empty() {
         return match std::fs::remove_file(path) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
     }
-    let saved: HashMap<String, &Draft> = drafts.iter().map(|(t, d)| (tag(*t), d)).collect();
-    std::fs::write(path, serde_json::to_vec(&saved)?)
+    let drafts = drafts.iter().map(|(t, d)| (tag(*t), d.clone())).collect();
+    // Never half a file, whatever happens meanwhile.
+    let whole = path.with_extension("tmp");
+    std::fs::write(&whole, serde_json::to_vec(&SavedDrafts { account, drafts })?)?;
+    std::fs::rename(whole, path)
 }
 
 pub struct Model {
@@ -225,6 +249,13 @@ pub struct Model {
     pub login: Login,
     pub net: Net,
     pub rows: Vec<Row>,
+    /// Hidden and archived conversations, not among the others.
+    pub aside: Vec<Row>,
+    /// MD5 of the PIN for hidden ones, empty without one, and whether it has been entered.
+    pub pin: String,
+    pub unlocked: bool,
+    /// People written to who are neither friends nor in the list.
+    strangers: HashMap<Thread, Contact>,
     pub friends: Vec<Person>,
     pub groups: Vec<Person>,
     pub hits: Vec<Hit>,
@@ -242,6 +273,7 @@ pub struct Model {
     pub sync: Option<SyncState>,
     pub window_active: bool,
     pub drafts: HashMap<Thread, Draft>,
+    drafts_of: u64,
     /// By the url in the message.
     pub transfers: HashMap<String, Transfer>,
     /// Finished downloads by url.
@@ -305,12 +337,17 @@ fn people(kind: Kind, list: Vec<Contact>) -> Vec<Person> {
 
 impl Model {
     pub fn new(engine: Rc<Engine>, first: Option<Thread>, drafts_file: Option<PathBuf>) -> Self {
+        let (drafts_of, drafts) = drafts_file.as_deref().map(load_drafts).unwrap_or_default();
         Self {
             engine,
             me: None,
             login: Login::Out { error: None },
             net: Net::Connecting,
             rows: vec![],
+            aside: vec![],
+            pin: String::new(),
+            unlocked: false,
+            strangers: HashMap::new(),
             friends: vec![],
             groups: vec![],
             hits: vec![],
@@ -325,7 +362,8 @@ impl Model {
             notice: None,
             sync: None,
             window_active: false,
-            drafts: drafts_file.as_deref().map(load_drafts).unwrap_or_default(),
+            drafts,
+            drafts_of,
             drafts_file,
             transfers: HashMap::new(),
             saved: HashMap::new(),
@@ -346,6 +384,14 @@ impl Model {
             cx.background_executor().timer(Duration::from_secs(3)).await;
             this.update(cx, |this, _| this.save_drafts()).ok();
         }));
+    }
+
+    /// Puts something among the drafts of a conversation that is no longer on screen.
+    pub fn keep_file(&mut self, t: Thread, file: Kept, cx: &mut Context<Self>) {
+        let mut draft = self.drafts.get(&t).cloned().unwrap_or_default();
+        draft.files.push(file);
+        self.keep_draft(t, draft, cx);
+        cx.emit(Changed::Lists);
     }
 
     /// Asks for a newer version. Quiet when there is none, or no way to know.
@@ -374,7 +420,10 @@ impl Model {
             let done = work.await;
             this.update(cx, |this, cx| {
                 match done {
-                    Ok(()) => this.update = Update::Ready,
+                    Ok(()) => {
+                        this.update = Update::Ready;
+                        this.notify_user("Bản mới đã sẵn sàng, mở lại trong phần cài đặt", cx);
+                    }
                     Err(e) => {
                         this.update = Update::Found(r);
                         this.notify_user(e, cx);
@@ -410,26 +459,53 @@ impl Model {
         }
     }
 
-    fn notify_away(&self, tag: &str, title: &str, body: String, cx: &mut Context<Self>) {
-        cx.show_system_notification(SystemNotification {
-            tag: tag.to_owned().into(),
-            title: title.to_owned().into(),
-            body: body.into(),
-            actions: vec![],
-        });
+    fn notify_away(&self, thread: Option<Thread>, title: &str, body: String, face: String, cx: &mut Context<Self>) {
         cx.emit(Changed::Alert);
+        // In front of the user the list says it already.
+        if self.window_active {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let mut note = crate::popup::Note { thread, title: title.to_owned(), text: body, face: None };
+            if face.is_empty() {
+                return crate::popup::show(note);
+            }
+            let picture = self.engine.fetch(face);
+            cx.background_spawn(async move {
+                note.face = picture.await.ok().flatten();
+                crate::popup::show(note);
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = face;
+            cx.show_system_notification(gpui::SystemNotification {
+                tag: thread.map(tag).unwrap_or_default().into(),
+                title: title.to_owned().into(),
+                body: body.into(),
+                actions: vec![],
+            });
+        }
     }
 
     /// The conversation is being read: its notification has served its purpose.
     pub fn seen(&self, t: Thread, cx: &App) {
         self.send(Cmd::Seen(t));
+        #[cfg(windows)]
+        {
+            let _ = cx;
+            crate::popup::dismiss(t);
+        }
+        #[cfg(not(windows))]
         cx.dismiss_system_notification(&tag(t)).detach();
     }
 
     pub fn save_drafts(&self) {
         if let Some(path) = &self.drafts_file {
             // The window is closing, so there is nobody left to tell.
-            let _ = save_drafts(path, &self.drafts);
+            let _ = save_drafts(path, self.drafts_of, &self.drafts);
         }
     }
 
@@ -478,7 +554,23 @@ impl Model {
     }
 
     pub fn row(&self, t: Thread) -> Option<&Row> {
-        self.rows.iter().find(|r| r.conv.thread == t)
+        self.rows.iter().chain(&self.aside).find(|r| r.conv.thread == t)
+    }
+
+    pub fn archived(&self) -> impl Iterator<Item = &Row> {
+        self.aside.iter().filter(|r| !r.conv.hidden)
+    }
+
+    /// Unread messages that count.
+    pub fn unread(&self) -> u32 {
+        self.rows.iter().filter(|r| !r.conv.muted).map(|r| r.conv.unread).sum()
+    }
+
+    /// Opens a conversation with somebody who may not be in any list.
+    pub fn write_to(&mut self, who: &Contact, cx: &mut Context<Self>) {
+        let t = Thread { kind: Kind::User, id: who.id };
+        self.strangers.insert(t, who.clone());
+        self.select(t, cx);
     }
 
     pub fn person(&self, t: Thread) -> Option<&Person> {
@@ -491,13 +583,19 @@ impl Model {
         if let Some(r) = self.row(t) {
             return (r.title.clone(), r.conv.avatar.clone());
         }
-        match self.person(t) {
-            Some(p) => (p.name.clone(), p.avatar.clone()),
-            None => (format!("Người dùng {}", t.id).into(), String::new()),
+        match (self.person(t), self.strangers.get(&t)) {
+            (Some(p), _) => (p.name.clone(), p.avatar.clone()),
+            (None, Some(who)) => (who.name.clone().into(), who.avatar.clone()),
+            (None, None) => (format!("Người dùng {}", t.id).into(), String::new()),
         }
     }
 
     pub fn select(&mut self, t: Thread, cx: &mut Context<Self>) {
+        let hidden = self.row(t).is_some_and(|r| r.conv.hidden);
+        if hidden && !self.unlocked {
+            return self.notify_user("Trò chuyện này đang ẩn. Gõ mã PIN vào ô tìm kiếm để mở", cx);
+        }
+        self.unlocked = hidden;
         self.open = Some(t);
         self.send(Cmd::Open(t));
         if self.row(t).is_some_and(|r| r.conv.unread > 0) {
@@ -568,11 +666,26 @@ impl Model {
         }
     }
 
+    /// A conversation hidden while it is open goes away, unless it was opened with the PIN.
+    fn close_hidden(&mut self, cx: &mut Context<Self>) {
+        if !self.unlocked && self.open.and_then(|t| self.row(t)).is_some_and(|r| r.conv.hidden) {
+            self.open = None;
+            cx.emit(Changed::App);
+        }
+    }
+
+    /// Whether the text is the PIN for hidden conversations.
+    pub fn is_pin(&self, text: &str) -> bool {
+        !self.pin.is_empty() && zalo_core::crypto::md5_hex(text.as_bytes()).eq_ignore_ascii_case(&self.pin)
+    }
+
     fn upsert(&mut self, c: Conv) {
         self.rows.retain(|r| r.conv.thread != c.thread);
-        let at = self.rows.partition_point(|r| sort_key(&r.conv) <= sort_key(&c));
+        self.aside.retain(|r| r.conv.thread != c.thread);
+        let list = if c.hidden || c.archived { &mut self.aside } else { &mut self.rows };
+        let at = list.partition_point(|r| sort_key(&r.conv) <= sort_key(&c));
         let me = self.me.as_ref().map_or(0, |m| m.id);
-        self.rows.insert(at, row(c, me));
+        list.insert(at, row(c, me));
     }
 
     fn incoming(&mut self, t: Thread, msg: &Message, cx: &mut Context<Self>) {
@@ -583,12 +696,11 @@ impl Model {
         if self.window_active && self.open == Some(t) {
             return;
         }
-        if self.row(t).is_some_and(|r| r.conv.muted) {
+        if self.row(t).is_some_and(|r| r.conv.quiet()) {
             return;
         }
-        let (title, _) = self.describe(t);
-        // The tag round-trips the thread when the notification is clicked.
-        self.notify_away(&tag(t), &title, notification_text(t, msg), cx);
+        let (title, face) = self.describe(t);
+        self.notify_away(Some(t), &title, notification_text(t, msg), face, cx);
     }
 
     /// Applies a burst of events with a single refresh of the lists.
@@ -651,9 +763,11 @@ impl Model {
                 cx.emit(Changed::App);
             }
             Event::Me(me) => {
-                if self.me.as_ref().is_some_and(|old| old.id != me.id) {
+                if !matches!(self.drafts_of, 0) && self.drafts_of != me.id {
                     self.drafts.clear();
+                    self.save_drafts();
                 }
+                self.drafts_of = me.id;
                 self.me = Some(me);
                 self.login = Login::In;
                 cx.emit(Changed::App);
@@ -665,13 +779,16 @@ impl Model {
                         // What failed without a connection gets another chance.
                         Net::Online => {
                             self.send(Cmd::Requests);
+                            if let Some(t) = self.open.filter(|t| t.kind == Kind::Group) {
+                                self.send(Cmd::Members(t.id));
+                            }
                             self.stickers.retain(|_, url| url.is_some());
                             images::retry(cx);
                             cx.emit(Changed::Transfers);
                         }
                         Net::Replaced if !self.window_active => {
                             let body = "Tài khoản vừa được mở ở nơi khác, ở đây tạm dừng nhận tin".to_owned();
-                            self.notify_away("net", "Zalo GPUI", body, cx);
+                            self.notify_away(None, "Zalo GPUI", body, String::new(), cx);
                         }
                         _ => {}
                     }
@@ -680,14 +797,19 @@ impl Model {
             }
             Event::Convs(list) => {
                 let me = self.me.as_ref().map_or(0, |m| m.id);
-                self.rows = list.into_iter().map(|c| row(c, me)).collect();
-                if let Some(t) = self.first.take_if(|_| !self.rows.is_empty()) {
+                (self.aside, self.rows) =
+                    list.into_iter().map(|c| row(c, me)).partition(|r| r.conv.hidden || r.conv.archived);
+                if let Some(t) = self.first.take_if(|_| !self.rows.is_empty())
+                    && !self.row(t).is_some_and(|r| r.conv.hidden)
+                {
                     self.select(t, cx);
                 }
+                self.close_hidden(cx);
                 self.lists_changed = true;
             }
             Event::Conv(c) => {
                 self.upsert(c);
+                self.close_hidden(cx);
                 self.lists_changed = true;
             }
             Event::Contacts { friends, groups } => {
@@ -739,7 +861,8 @@ impl Model {
             }
             Event::Missed(n) => {
                 if !self.window_active {
-                    self.notify_away("missed", "Zalo GPUI", format!("{n} tin nhắn mới trong lúc mất kết nối"), cx);
+                    let body = format!("{n} tin nhắn mới trong lúc mất kết nối");
+                    self.notify_away(None, "Zalo GPUI", body, String::new(), cx);
                 }
             }
             Event::Media { thread, what, msgs, end } => self.chat(thread, ChatEvent::Media { what, msgs, end }, cx),
@@ -751,7 +874,7 @@ impl Model {
                 }
                 self.chat(thread, ChatEvent::Message { msg, live }, cx);
             }
-            Event::Page { thread, msgs, older, end } => self.chat(thread, ChatEvent::Page { msgs, older, end }, cx),
+            Event::Page { thread, msgs, before, end } => self.chat(thread, ChatEvent::Page { msgs, before, end }, cx),
             Event::Around { thread, msgs, focus, more } => {
                 self.chat(thread, ChatEvent::Around { msgs, focus, more }, cx)
             }
@@ -773,16 +896,21 @@ impl Model {
                 if self.window_active {
                     self.notify_user(format!("{} {body}", who.name), cx);
                 } else {
-                    self.notify_away("friend", &who.name, body, cx);
+                    self.notify_away(None, &who.name, body, who.avatar, cx);
                 }
             }
             Event::FoundPhone(phone, who) => {
                 self.found = Some((phone, who));
                 cx.emit(Changed::FoundPhone);
             }
-            Event::Opened(t) => self.select(t, cx),
+            Event::Created(t) => cx.emit(Changed::Created(t)),
+            Event::Pin(pin) => self.pin = pin,
             Event::Closed(t) => {
                 let name = self.describe(t).0;
+                if self.open == Some(t) {
+                    self.open = None;
+                    cx.emit(Changed::App);
+                }
                 self.notify_user(format!("Bạn không còn trong nhóm {name}"), cx);
             }
             Event::Stickers(list) => {
@@ -831,6 +959,8 @@ mod tests {
             unread: 0,
             pinned: false,
             muted: false,
+            hidden: false,
+            archived: false,
         };
         assert_eq!(preview(&c, 7), "Bạn: chào");
         assert_eq!(preview(&c, 8), "An: chào");
@@ -871,15 +1001,18 @@ mod tests {
                 Kept::File("a.png".into()),
                 Kept::Text { name: "message.txt".into(), text: "x".repeat(5000).into() },
             ],
+            reply: 9,
         };
         assert_eq!(d.preview(), "dở dang");
         assert_eq!(Draft { text: " ".into(), ..d.clone() }.preview(), "[2 tệp đính kèm]");
-        assert!(Draft { text: "\n".into(), files: vec![] }.is_empty());
-        save_drafts(&path, &HashMap::from([(t, d.clone())])).unwrap();
-        assert_eq!(load_drafts(&path).get(&t), Some(&d));
-        save_drafts(&path, &HashMap::new()).unwrap();
+        assert!(Draft { text: "\n".into(), ..Default::default() }.is_empty());
+        save_drafts(&path, 5, &HashMap::from([(t, d.clone())])).unwrap();
+        assert_eq!(load_drafts(&path), (5, HashMap::from([(t, d.clone())])));
+        std::fs::write(&path, r#"{"1:7":{"text":"a","files":[]}}"#).unwrap();
+        assert_eq!(load_drafts(&path).1.len(), 1);
+        save_drafts(&path, 5, &HashMap::new()).unwrap();
         assert!(!path.exists());
-        save_drafts(&path, &HashMap::new()).unwrap();
+        save_drafts(&path, 5, &HashMap::new()).unwrap();
     }
 
     #[test]
@@ -902,6 +1035,8 @@ mod tests {
             unread: 0,
             pinned,
             muted: false,
+            hidden: false,
+            archived: false,
         };
         let mut v = [c(1, false, 9), c(2, true, 1), c(3, false, 10)];
         v.sort_by_key(sort_key);

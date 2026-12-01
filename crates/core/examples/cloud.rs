@@ -137,7 +137,7 @@ fn picture(path: &Path, w: u32, h: u32, seed: u32) {
 
 fn main() {
     let dir = PathBuf::from(std::env::args().nth(1).expect("data dir"));
-    let engine = Engine::start(dir, false).expect("close the app first");
+    let engine = Engine::start(dir, false, false).expect("close the app first");
     let none = Thread { kind: zalo_core::Kind::User, id: 0 };
     let (mut cloud, mut online) = (none, false);
     let start = Instant::now();

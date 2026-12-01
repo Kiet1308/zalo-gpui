@@ -44,6 +44,17 @@ pub struct Conv {
     pub unread: u32,
     pub pinned: bool,
     pub muted: bool,
+    /// Only shown to whoever knows the PIN.
+    pub hidden: bool,
+    /// Out of the way, in a list of its own.
+    pub archived: bool,
+}
+
+impl Conv {
+    /// Must not call for attention.
+    pub fn quiet(&self) -> bool {
+        self.muted || self.hidden || self.archived
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

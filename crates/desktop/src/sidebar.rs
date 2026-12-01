@@ -31,6 +31,8 @@ enum Tab {
 #[derive(Clone, Copy)]
 enum Item {
     Conv(usize),
+    /// Hidden or archived.
+    Aside(usize),
     Friend(usize),
     Group(usize),
     Hit(usize),
@@ -52,6 +54,8 @@ pub struct Sidebar {
     confirm_exit: bool,
     show_settings: bool,
     menu: Option<(Point<Pixels>, Thread)>,
+    /// The menu shows for how long to mute.
+    menu_mute: bool,
     debounce: Option<Task<()>>,
     _subs: [Subscription; 2],
 }
@@ -114,6 +118,7 @@ impl Sidebar {
             confirm_exit: false,
             show_settings: false,
             menu: None,
+            menu_mute: false,
             debounce: None,
             _subs: subs,
         };
@@ -123,8 +128,10 @@ impl Sidebar {
 
     fn query_changed(&mut self, cx: &mut Context<Self>) {
         let query = self.search.read(cx).value().trim().to_owned();
-        let long = query.chars().count() >= 2;
+        let pin = self.model.read(cx).is_pin(&query);
+        let long = query.chars().count() >= 2 && !pin;
         self.model.update(cx, |m, _| {
+            m.unlocked = pin || m.open.and_then(|t| m.row(t)).is_some_and(|r| r.conv.hidden);
             m.search(String::new());
             m.searching = long;
         });
@@ -148,6 +155,7 @@ impl Sidebar {
         let m = self.model.read(cx);
         match *self.items.get(ix)? {
             Item::Conv(i) => Some((m.rows.get(i)?.conv.thread, 0)),
+            Item::Aside(i) => Some((m.aside.get(i)?.conv.thread, 0)),
             Item::Friend(i) => Some((m.friends.get(i)?.thread, 0)),
             Item::Group(i) => Some((m.groups.get(i)?.thread, 0)),
             Item::Hit(i) => m.hits.get(i).map(|h| (h.thread, h.id)),
@@ -174,11 +182,16 @@ impl Sidebar {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let query = text::fold(self.search.read(cx).value().trim());
+        let typed = self.search.read(cx).value();
+        let query = text::fold(typed.trim());
         let m = self.model.read(cx);
         self.items.clear();
-        if query.is_empty() {
+        let aside = |hidden: bool| (0..m.aside.len()).filter(move |i| m.aside[*i].conv.hidden == hidden);
+        if m.is_pin(typed.trim()) {
+            self.items.extend(aside(true).map(Item::Aside));
+        } else if query.is_empty() {
             match self.tab {
+                Tab::Chats if self.chip == 2 => self.items.extend(aside(false).map(Item::Aside)),
                 Tab::Chats => {
                     // The open one stays, so the list does not move under the mouse when it is read.
                     let open = |i: &usize| m.open == Some(m.rows[*i].conv.thread);
@@ -192,8 +205,9 @@ impl Sidebar {
         } else {
             let hit = |key: &str| key.contains(&query);
             self.items.extend((0..m.rows.len()).filter(|i| hit(&m.rows[*i].key)).map(Item::Conv));
+            self.items.extend(aside(false).filter(|i| hit(&m.aside[*i].key)).map(Item::Aside));
             // Contacts already listed as a conversation would show up twice.
-            let known: HashSet<Thread> = m.rows.iter().map(|r| r.conv.thread).collect();
+            let known: HashSet<Thread> = m.rows.iter().chain(&m.aside).map(|r| r.conv.thread).collect();
             let new = |t: Thread| !known.contains(&t);
             let friends = (0..m.friends.len()).filter(|i| hit(&m.friends[*i].key) && new(m.friends[*i].thread));
             self.items.extend(friends.map(Item::Friend));
@@ -249,7 +263,11 @@ impl Sidebar {
         let m = self.model.read(cx);
         // The model can shrink between its change and our rebuild.
         let view = match item {
-            Item::Conv(i) => m.rows.get(i).map(|r| View {
+            Item::Conv(i) | Item::Aside(i) => match item {
+                Item::Conv(_) => m.rows.get(i),
+                _ => m.aside.get(i),
+            }
+            .map(|r| View {
                 thread: r.conv.thread,
                 title: r.title.clone(),
                 avatar: r.conv.avatar.clone(),
@@ -304,11 +322,12 @@ impl Sidebar {
             .when(!open, |d| d.hover(|s| s.bg(c.hover)))
             .when(!open && !self.query.is_empty() && ix == self.pick, |d| d.bg(c.hover))
             .on_click(cx.listener(move |this, _, _, cx| this.open_row(ix, cx)))
-            .when(matches!(item, Item::Conv(_)), |d| {
+            .when(matches!(item, Item::Conv(_) | Item::Aside(_) | Item::Friend(_) | Item::Group(_)), |d| {
                 d.on_mouse_down(
                     MouseButton::Right,
                     cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                         this.menu = Some((e.position, thread));
+                        this.menu_mute = false;
                         cx.notify();
                     }),
                 )
@@ -393,9 +412,14 @@ impl Sidebar {
 
     fn menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (at, thread) = self.menu?;
-        let (pinned, muted) = self.model.read(cx).row(thread).map(|r| (r.conv.pinned, r.conv.muted))?;
+        let m = self.model.read(cx);
+        let conv = m.row(thread).map(|r| &r.conv);
+        let on = |f: fn(&zalo_core::Conv) -> bool| conv.is_some_and(f);
+        let (pinned, muted, hidden, archived) =
+            (on(|c| c.pinned), on(|c| c.muted), on(|c| c.hidden), on(|c| c.archived));
+        let (unread, no_pin) = (conv.map_or(0, |c| c.unread), m.pin.is_empty());
         let c = colors(cx);
-        let entry = |id: &'static str, name: &'static str, label: &'static str, cmd: fn(Thread, bool) -> Cmd, on| {
+        let entry = |id: &'static str, name: &'static str, label: &'static str| {
             div()
                 .id(id)
                 .px_2()
@@ -404,31 +428,95 @@ impl Sidebar {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(pt(13.))
                 .cursor_pointer()
                 .hover(|s| s.bg(c.hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.model.read(cx).send(cmd(thread, on));
-                    this.menu = None;
-                    cx.notify();
-                }))
-                .child(icon(name, 16., c.muted))
+                .when(!name.is_empty(), |d| d.child(icon(name, 16., c.muted)))
+                .when(name.is_empty(), |d| d.pl(px(32.)))
                 .child(label)
         };
-        let pin = entry("pin", "pin", if pinned { "Bỏ ghim" } else { "Ghim" }, Cmd::Pin, !pinned);
-        let mute = entry("mute", "muted", if muted { "Bật thông báo" } else { "Tắt thông báo" }, Cmd::Mute, !muted);
+        let mut rows: Vec<AnyElement> = vec![];
+        let mut add = |row: gpui::Stateful<gpui::Div>, cmd: Cmd, cx: &mut Context<Self>| {
+            let cmd = std::cell::RefCell::new(Some(cmd));
+            let row = row.on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(cmd) = cmd.take() {
+                    this.model.read(cx).send(cmd);
+                }
+                this.menu = None;
+                cx.notify();
+            }));
+            rows.push(row.into_any_element());
+        };
+        if unread > 0 {
+            add(entry("read", "checks", "Đánh dấu đã đọc"), Cmd::Seen(thread), cx);
+        }
+        if !hidden && !archived {
+            add(entry("pin", "pin", if pinned { "Bỏ ghim" } else { "Ghim" }), Cmd::Pin(thread, !pinned), cx);
+        }
+        if muted {
+            add(entry("loud", "muted", "Bật thông báo"), Cmd::Mute(thread, 0), cx);
+        }
+        let label = if archived { "Bỏ lưu trữ" } else { "Lưu trữ" };
+        if !hidden {
+            add(entry("archive", "folder", label), Cmd::Archive(thread, !archived), cx);
+        }
+        if hidden {
+            add(entry("show", "eye", "Bỏ ẩn trò chuyện"), Cmd::Hide(thread, false), cx);
+        }
+        let mut mutes = vec![];
+        if !muted && !self.menu_mute {
+            mutes.push(
+                entry("mute", "muted", "Tắt thông báo…")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_mute = true;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+        if !muted && self.menu_mute {
+            mutes.push(
+                div().px_2().py(px(6.)).flex().gap_2().text_color(c.muted).child("Tắt thông báo").into_any_element(),
+            );
+            let spans = [
+                ("Trong 1 giờ", 3600),
+                ("Trong 4 giờ", 4 * 3600),
+                ("Đến 8:00 sáng", text::until_eight()),
+                ("Đến khi bật lại", -1),
+            ];
+            mutes.extend(spans.map(|(label, secs)| {
+                entry(label, "", label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.model.read(cx).send(Cmd::Mute(thread, secs));
+                        this.menu = None;
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }));
+        }
+        let hide = (!hidden).then(|| {
+            entry("hide", "eye-off", "Ẩn trò chuyện").on_click(cx.listener(move |this, _, _, cx| {
+                this.model.update(cx, |m, cx| match no_pin {
+                    true => cx.emit(Changed::Dialog(Dialog::Pin(thread))),
+                    false => m.send(Cmd::Hide(thread, true)),
+                });
+                this.menu = None;
+                cx.notify();
+            }))
+        });
         let menu = div()
             .occlude()
-            .min_w(px(180.))
+            .min_w(px(190.))
             .p_1()
             .rounded_lg()
             .bg(c.panel)
             .border_1()
             .border_color(c.border)
             .shadow_lg()
+            .text_size(pt(13.))
             .text_color(c.text)
-            .child(pin)
-            .child(mute)
+            .children(rows)
+            .children(mutes)
+            .children(hide)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
                 this.menu = None;
                 cx.notify();
@@ -438,7 +526,7 @@ impl Sidebar {
 
     /// Somebody who wants to be a friend, or whom we asked.
     fn request(&self, ix: usize, r: Request, c: &Colors, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let (t, id) = (direct(&r.who), r.who.id);
+        let (who, id) = (r.who.clone(), r.who.id);
         let sub = match (r.sent, r.message.is_empty()) {
             (true, _) => "Đang chờ họ đồng ý".to_owned(),
             (false, true) => "Muốn kết bạn với bạn".into(),
@@ -475,7 +563,7 @@ impl Sidebar {
             .gap_3()
             .cursor_pointer()
             .hover(|s| s.bg(c.hover))
-            .on_click(cx.listener(move |this, _, _, cx| this.model.update(cx, |m, cx| m.select(t, cx))))
+            .on_click(cx.listener(move |this, _, _, cx| this.model.update(cx, |m, cx| m.write_to(&who, cx))))
             .child(face)
             .child(
                 div()
@@ -500,7 +588,12 @@ impl Sidebar {
             Tab::Chats => {
                 let unread = m.rows.iter().filter(|r| r.conv.unread > 0).count();
                 let second = if unread > 0 { format!("Chưa đọc ({unread})") } else { "Chưa đọc".into() };
-                vec!["Tất cả".to_owned(), second]
+                let mut labels = vec!["Tất cả".to_owned(), second];
+                let archived = m.archived().count();
+                if archived > 0 || self.chip == 2 {
+                    labels.push(format!("Lưu trữ ({archived})"));
+                }
+                labels
             }
             Tab::People => {
                 let asked = m.asked();
@@ -608,6 +701,12 @@ impl Sidebar {
                     cx.notify();
                 },
             )))
+            .child(switch("popup", "Hiện thông báo tin mới", !cx.global::<Settings>().no_popup, &c).on_click(
+                cx.listener(|_, _, _, cx| {
+                    settings::set_no_popup(!cx.global::<Settings>().no_popup, cx);
+                    cx.notify();
+                }),
+            ))
             .children(self.update_row(cx))
             .child(
                 div()

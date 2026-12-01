@@ -9,7 +9,7 @@ use crate::{
     login::{QrEnd, QrEvent},
     now_ms, parse_message,
     socket::{self, Frame, Reader, Writer},
-    store::Store,
+    store::{Flag, Store},
     str_of, sync, unwrap_json,
     vault::{self, Session},
     video,
@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Notify, Semaphore, mpsc, oneshot},
@@ -70,7 +70,12 @@ pub enum Cmd {
     /// Copies recent history from the phone.
     Sync,
     Pin(Thread, bool),
-    Mute(Thread, bool),
+    /// For so many seconds; -1 is until further notice and 0 ends it.
+    Mute(Thread, i64),
+    Hide(Thread, bool),
+    Archive(Thread, bool),
+    /// Four digits that show the hidden conversations, and one to hide right away.
+    SetPin(String, Option<Thread>),
     Search(String),
     Stickers(String),
     StickerUrl(u64),
@@ -105,6 +110,8 @@ pub enum Cmd {
     CreateGroup(String, Vec<u64>),
     ChangeGroup(u64, GroupChange),
     Reconnect,
+    /// The computer woke up. Unlike `Reconnect` it does not take the session back from another place.
+    Woke,
     Logout,
 }
 
@@ -151,7 +158,8 @@ pub enum Event {
     Page {
         thread: Thread,
         msgs: Vec<Message>,
-        older: bool,
+        /// The position these come before; none for the newest.
+        before: Option<(i64, u64)>,
         end: bool,
     },
     /// Messages around `focus`. `more` means newer ones exist past the end.
@@ -199,7 +207,10 @@ pub enum Event {
     Asked(Contact),
     /// Who has this phone number.
     FoundPhone(String, Option<Contact>),
-    Opened(Thread),
+    /// A group was made, or could not be.
+    Created(Option<Thread>),
+    /// MD5 of the PIN for hidden conversations, empty without one.
+    Pin(String),
     /// A conversation that is over: left, or gone.
     Closed(Thread),
     Search {
@@ -253,10 +264,14 @@ pub struct Engine {
 
 impl Engine {
     /// `offline` only shows what is stored in `dir`.
-    pub fn start(dir: PathBuf, offline: bool) -> Result<Self> {
+    /// `handoff` goes on for a process that just ended, also in being paused.
+    pub fn start(dir: PathBuf, offline: bool, handoff: bool) -> Result<Self> {
         std::fs::create_dir_all(dir.join("cache"))?;
         crate::log::open(&dir);
         let store = Store::open(&dir.join("zalo.db"))?;
+        if !handoff {
+            store.set("replaced", "")?;
+        }
         let (tx, rx) = mpsc::unbounded_channel();
         let (etx, events) = async_channel::unbounded();
         let spawned = std::thread::Builder::new().name("zalo".into()).stack_size(1 << 20).spawn(move || {
@@ -276,6 +291,16 @@ impl Engine {
     pub fn send(&self, cmd: Cmd) {
         // Only fails once the engine thread is gone, which means the process is exiting.
         let _ = self.tx.send(cmd);
+    }
+
+    /// Fetches media from any thread, for as long as the engine runs.
+    pub fn fetcher(&self) -> impl Fn(String) -> Option<Vec<u8>> + Send + use<> {
+        let commands = self.tx.clone();
+        move |url| {
+            let (tx, rx) = oneshot::channel();
+            commands.send(Cmd::Fetch(url, tx)).ok()?;
+            rx.blocking_recv().ok()?
+        }
     }
 
     pub fn fetch(&self, url: String) -> oneshot::Receiver<Option<Vec<u8>>> {
@@ -314,6 +339,24 @@ struct Ctx {
     texts: tokio::sync::Mutex<()>,
     media_slots: Semaphore,
     reconnect: Notify,
+    /// Messages may be missing that came while we were away.
+    hole: Cell<bool>,
+    /// Groups in which that has been taken note of.
+    checked: RefCell<HashSet<u64>>,
+    /// Requests made for what is queued, since connecting.
+    queue_pages: Cell<u32>,
+    opened: Cell<Option<Thread>>,
+    /// Members looked up in the last minutes.
+    crowds: RefCell<HashMap<u64, Crowd>>,
+    /// Friend requests as the server last told them.
+    asked: RefCell<Vec<Request>>,
+}
+
+struct Crowd {
+    at: Instant,
+    list: Vec<Contact>,
+    owner: u64,
+    deputies: Vec<u64>,
 }
 
 type Shared = Rc<Ctx>;
@@ -531,6 +574,7 @@ async fn resume(cx: Shared, session: Session) {
     }
     let sync = cx.clone();
     let h = spawn_local(async move {
+        let _ = sync.sync_flags().await.inspect_err(quiet);
         if let Err(e) = sync.sync_people().await {
             sync.emit(Event::Notice(format!("Không đồng bộ được danh bạ: {e}")));
         }
@@ -583,6 +627,9 @@ async fn sign_in(cx: &Shared, session: &Session) -> bool {
 /// Keeps the connection up. Returns when another session took over and the user wants it back.
 async fn sockets(cx: &Shared) {
     let Some(api) = cx.api() else { return };
+    if cx.store.get("replaced").as_deref() == Some("1") {
+        return cx.paused().await;
+    }
     let mut attempt = 0usize;
     loop {
         cx.emit(Event::Net(Net::Connecting));
@@ -606,8 +653,8 @@ async fn sockets(cx: &Shared) {
         crate::log::write(format!("socket closed: {code}"));
         if matches!(code, socket::DUPLICATE | socket::KICKED) {
             // Retrying at once would fight the other session forever.
-            cx.emit(Event::Net(Net::Replaced));
-            return cx.reconnect.notified().await;
+            let _ = cx.store.set("replaced", "1");
+            return cx.paused().await;
         }
         cx.emit(Event::Net(Net::Connecting));
         let wait = Duration::from_secs(1 << attempt.min(5));
@@ -644,6 +691,12 @@ impl Ctx {
             texts: Default::default(),
             media_slots: Semaphore::new(6),
             reconnect: Notify::new(),
+            hole: Cell::new(false),
+            checked: RefCell::default(),
+            queue_pages: Cell::new(0),
+            opened: Cell::new(None),
+            crowds: RefCell::default(),
+            asked: RefCell::default(),
         }
     }
 
@@ -657,6 +710,13 @@ impl Ctx {
 
     fn need_api(&self) -> Result<Api> {
         self.api().ok_or_else(|| Error::Other("Chưa kết nối tới Zalo".into()))
+    }
+
+    /// Another session has taken over: waits for the user to want it back.
+    async fn paused(&self) {
+        self.emit(Event::Net(Net::Replaced));
+        self.reconnect.notified().await;
+        let _ = self.store.set("replaced", "");
     }
 
     /// Waits for a sign-in that is under way, so what is sent right after the start goes out instead of failing.
@@ -695,6 +755,7 @@ impl Ctx {
         let Some(me) = me else { return };
         self.me.set(me.id);
         self.emit(Event::Me(me));
+        self.emit(Event::Pin(self.store.get("pin").unwrap_or_default()));
         self.show_lists();
     }
 
@@ -769,6 +830,53 @@ impl Ctx {
         }
     }
 
+    async fn hide(&self, t: Thread, on: bool) -> Result<()> {
+        self.need_api()?.hide(t, on).await?;
+        self.mark(t, Flag::Hidden, on as i64)?;
+        self.show_lists();
+        let hint = if on { "Đã ẩn. Gõ mã PIN vào ô tìm kiếm để xem lại" } else { "Đã bỏ ẩn" };
+        self.emit(Event::Notice(hint.into()));
+        Ok(())
+    }
+
+    fn mark(&self, t: Thread, flag: Flag, value: i64) -> Result<()> {
+        self.store.flag(t, flag, value)?;
+        self.show_conv(t);
+        Ok(())
+    }
+
+    /// What conversations are marked as. A failure keeps the last known state.
+    async fn sync_flags(&self) -> Result<()> {
+        let api = self.need_api()?;
+        let (pinned, muted, hidden, archived) = tokio::join!(api.pinned(), api.muted(), api.hidden(), api.archived());
+        let on = |list: Vec<Thread>| -> Vec<(Thread, i64)> { list.into_iter().map(|t| (t, 1)).collect() };
+        let mut counts = vec![];
+        for (flag, list) in [
+            (Flag::Pinned, pinned.map(on)),
+            (Flag::Muted, muted),
+            (Flag::Archived, archived.map(on)),
+            (
+                Flag::Hidden,
+                hidden.map(|(pin, list)| {
+                    let _ = self.store.set("pin", &pin);
+                    self.emit(Event::Pin(pin));
+                    on(list)
+                }),
+            ),
+        ] {
+            match list {
+                Ok(list) => {
+                    self.store.set_flags(flag, &list)?;
+                    counts.push(format!("{flag:?} {}", list.len()));
+                }
+                Err(e) => quiet(&e),
+            }
+        }
+        crate::log::write(counts.join(", "));
+        self.show_lists();
+        Ok(())
+    }
+
     async fn sync_people(&self) -> Result<()> {
         // Closing and reopening the window signs in again; the lists do not change that fast.
         if self.fresh("people_at", Duration::from_secs(3600)) {
@@ -784,13 +892,6 @@ impl Ctx {
             groups.extend(api.groups(chunk).await?.into_iter().map(|g| g.contact));
         }
         self.store.set_contacts(Kind::Group, &groups)?;
-        // Cosmetic flags: a failure here keeps the last known state.
-        if let Ok(list) = api.pinned().await {
-            self.store.set_pinned(&list)?;
-        }
-        if let Ok(list) = api.muted().await {
-            self.store.set_muted(&list)?;
-        }
         self.store.set("people_at", &now_ms().to_string())?;
         self.show_lists();
         Ok(())
@@ -844,9 +945,12 @@ impl Ctx {
                     *attempt = 0;
                     crate::log::write("socket ready");
                     self.emit(Event::Net(Net::Online));
+                    self.queue_pages.set(0);
+                    self.checked.borrow_mut().clear();
+                    self.hole.set(self.queue_at(true) == 0);
                     if let Some(w) = self.writer.lock().await.as_mut() {
-                        for (i, group) in [(0, false), (1, true)] {
-                            if w.request_recent(i, group, 0).await.is_err() {
+                        for group in [false, true] {
+                            if w.request_recent(group as u32, group, self.queue_at(group), true).await.is_err() {
                                 return 1006;
                             }
                         }
@@ -868,8 +972,8 @@ impl Ctx {
         match (cmd, sub) {
             (501 | 551, 0) => self.incoming(list("msgs"), Kind::User, true),
             (521, 0) => self.incoming(list("groupMsgs"), Kind::Group, true),
-            (510, 1) => self.incoming(list("msgs"), Kind::User, false),
-            (511, 1) => self.incoming(list("groupMsgs"), Kind::Group, false),
+            (510, 1) => self.queued(false, &data, list("msgs")),
+            (511, 1) => self.queued(true, &data, list("groupMsgs")),
             (610..=612, _) => {
                 let sets = [("reacts", Kind::User), ("reactGroups", Kind::Group)];
                 sets.iter()
@@ -904,11 +1008,55 @@ impl Ctx {
         }
     }
 
+    /// The last action read from the server's queue of messages, 0 when none was.
+    fn queue_at(&self, group: bool) -> u64 {
+        self.store.get(if group { "queue:511" } else { "queue:510" }).and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+
+    fn queue_read(&self, group: bool, data: &Value) -> Result<u64> {
+        let last = id_of(&data["lastActionId"]);
+        if last > self.queue_at(group) {
+            self.store.set(if group { "queue:511" } else { "queue:510" }, &last.to_string())?;
+        }
+        Ok(last)
+    }
+
+    /// What was queued while we were away, one page at a time.
+    fn queued(self: &Rc<Self>, group: bool, data: &Value, msgs: &[Value]) -> Result<()> {
+        let evicted = data["queueStatus"].as_object().is_some_and(|q| q.values().any(|s| int_of(&s["evict"]) == 1));
+        if evicted {
+            self.hole.set(true);
+        }
+        self.incoming(msgs, if group { Kind::Group } else { Kind::User }, false)?;
+        let last = self.queue_read(group, data)?;
+        let more = data["more"].as_bool().unwrap_or_else(|| int_of(&data["more"]) == 1);
+        crate::log::write(format!(
+            "queue {group}: {} messages, more {more}, cursor {}, evicted {evicted}",
+            msgs.len(),
+            last != 0
+        ));
+        if !more || last == 0 {
+            return Ok(());
+        }
+        if self.queue_pages.replace(self.queue_pages.get() + 1) > 80 {
+            self.hole.set(true);
+            return Ok(());
+        }
+        let cx = self.clone();
+        let h = spawn_local(async move {
+            if let Some(w) = cx.writer.lock().await.as_mut() {
+                let _ = w.request_recent(2 + cx.queue_pages.get(), group, last, false).await;
+            }
+        });
+        self.session.borrow_mut().push(h.abort_handle());
+        Ok(())
+    }
+
     fn incoming(&self, raw: &[Value], kind: Kind, live: bool) -> Result<()> {
         let me = self.me.get();
         let mut touched = HashSet::new();
         let mut fresh = vec![];
-        let mut known: HashMap<Thread, i64> = HashMap::new();
+        let mut known: HashMap<Thread, (i64, bool)> = HashMap::new();
         let mut missed = 0;
         self.store.batch(|store| {
             for (t, m) in raw.iter().filter_map(|r| parse_message(r, kind, me)) {
@@ -917,19 +1065,31 @@ impl Ctx {
                     Ok(m) => {
                         // What came while we were away is new when it is later than all we had. A chat we had
                         // nothing of is history being filled in.
-                        let last = match known.get(&t) {
-                            Some(ts) => *ts,
-                            None => *known.entry(t).or_insert(store.conv(t)?.map_or(0, |c| c.last_ts)),
+                        let (last, quiet) = match known.get(&t) {
+                            Some(known) => *known,
+                            None => {
+                                let conv = store.conv(t)?;
+                                *known.entry(t).or_insert((
+                                    conv.as_ref().map_or(0, |c| c.last_ts),
+                                    conv.is_some_and(|c| c.quiet()),
+                                ))
+                            }
                         };
                         let new = live || (last > 0 && m.ts > last);
                         let unread = new && m.from != me;
+                        if kind == Kind::Group && new && self.hole.get() && self.checked.borrow_mut().insert(t.id) {
+                            let key = format!("gap:{}", t.id);
+                            if last > 0 && store.get(&key).is_none_or(|v| v.is_empty()) {
+                                store.set(&key, &last.to_string())?;
+                            }
+                        }
                         if m.from == me && new {
                             // Answered from another device.
                             store.ensure_conv(t)?;
                             store.read(t)?;
                         }
                         if store.put_msg(t, &m, unread)? {
-                            missed += (unread && !live) as u32;
+                            missed += (unread && !live && !quiet) as u32;
                             fresh.push((t, m));
                         } else if m.from == me {
                             self.emit(Event::Sent { thread: t, cli: m.cli_id, id: m.id });
@@ -1016,6 +1176,16 @@ impl Ctx {
             if let Some(tx) = self.sync_events.borrow().as_ref() {
                 let _ = tx.send((str_of(&c["act"]), unwrap_json(&c["data"])));
             }
+            return;
+        }
+        if matches!(c["act_type"].as_str(), Some("mute" | "pinned_convers" | "hidden_chat" | "archived_chat")) {
+            let cx = self.clone();
+            let h = spawn_local(async move {
+                // The change may take a moment to show up in the lists.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let _ = cx.sync_flags().await.inspect_err(quiet);
+            });
+            self.session.borrow_mut().push(h.abort_handle());
             return;
         }
         if let Some(kind @ ("fr" | "group")) = c["act_type"].as_str() {
@@ -1321,7 +1491,10 @@ impl Ctx {
     async fn handle(self: &Rc<Self>, cmd: Cmd) -> Result<()> {
         match cmd {
             Cmd::StartQr | Cmd::Logout => unreachable!("handled by the run loop"),
-            Cmd::Open(t) => self.open_thread(t).await,
+            Cmd::Open(t) => {
+                self.opened.set(Some(t));
+                self.open_thread(t).await
+            }
             Cmd::Older(t, ts, id) => self.older(t, ts, id).await,
             Cmd::SendText { thread, text, quote, mentions } => self.send_text(thread, text, quote, mentions).await,
             Cmd::SendFiles(t, files) => self.send_files(t, files).await,
@@ -1393,15 +1566,26 @@ impl Ctx {
             Cmd::Sync => self.sync_history().await,
             Cmd::Pin(t, on) => {
                 self.need_api()?.pin(t, on).await?;
-                self.store.flag(t, Some(on), None)?;
-                self.show_conv(t);
-                Ok(())
+                self.mark(t, Flag::Pinned, on as i64)
             }
-            Cmd::Mute(t, on) => {
-                self.need_api()?.mute(t, on).await?;
-                self.store.flag(t, None, Some(on))?;
-                self.show_conv(t);
-                Ok(())
+            Cmd::Mute(t, secs) => {
+                self.need_api()?.mute(t, secs).await?;
+                self.mark(t, Flag::Muted, if secs > 0 { now_ms() as i64 / 1000 + secs } else { -secs })
+            }
+            Cmd::Hide(t, on) => self.hide(t, on).await,
+            Cmd::Archive(t, on) => {
+                self.need_api()?.archive(t, on).await?;
+                self.mark(t, Flag::Archived, on as i64)
+            }
+            Cmd::SetPin(pin, hide) => {
+                let pin = crypto::md5_hex(pin.as_bytes());
+                self.need_api()?.set_pin(&pin).await?;
+                self.store.set("pin", &pin)?;
+                self.emit(Event::Pin(pin));
+                match hide {
+                    Some(t) => self.hide(t, true).await,
+                    None => Ok(()),
+                }
             }
             Cmd::Search(query) => {
                 let hits = self.store.search(&query, 50)?;
@@ -1470,21 +1654,42 @@ impl Ctx {
             Cmd::Forward { from, id, to } => self.forward(from, id, to).await,
             Cmd::SendVideos(t, files) => self.send_videos(t, files).await,
             Cmd::SendVoice(t, path, ms) => self.send_voice(t, path, ms).await,
-            Cmd::Requests => {
-                let list = self.need_api()?.requests().await?;
-                self.emit(Event::Requests(list));
-                Ok(())
-            }
+            Cmd::Requests => self.reload_requests().await,
             Cmd::AnswerRequest(id, accept) => {
-                self.need_api()?.answer_request(id, accept).await?;
+                let done = match self.need_api() {
+                    Ok(api) => api.answer_request(id, accept).await,
+                    Err(e) => Err(e),
+                };
+                if done.is_err() {
+                    self.emit(Event::Requests(self.asked.borrow().clone()));
+                    return done;
+                }
                 self.reload_people().await
             }
             Cmd::UndoRequest(id) => {
-                self.need_api()?.undo_request(id).await?;
+                let done = match self.need_api() {
+                    Ok(api) => api.undo_request(id).await,
+                    Err(e) => Err(e),
+                };
+                if done.is_err() {
+                    self.emit(Event::Requests(self.asked.borrow().clone()));
+                    return done;
+                }
                 self.reload_requests().await
             }
             Cmd::FindPhone(phone) => {
-                let found = self.need_api()?.find_phone(&phone).await?;
+                let found = match self.api() {
+                    Some(api) => api.find_phone(&phone).await,
+                    None => self.need_api().map(|_| None),
+                };
+                let found = match found {
+                    Ok(found) => found,
+                    Err(e) => {
+                        // Nobody must wait for an answer that will not come.
+                        self.emit(Event::FoundPhone(phone, None));
+                        return Err(e);
+                    }
+                };
                 if let Some(c) = &found {
                     let t = Thread { kind: Kind::User, id: c.id };
                     if self.store.contact(t)?.is_none() {
@@ -1504,14 +1709,23 @@ impl Ctx {
                 self.reload_people().await
             }
             Cmd::CreateGroup(name, members) => {
-                let api = self.need_api()?;
-                let id = api.create_group(&name, &members).await?;
+                let made = match self.need_api() {
+                    Ok(api) => api.create_group(&name, &members).await,
+                    Err(e) => Err(e),
+                };
+                let id = match made {
+                    Ok(id) => id,
+                    Err(e) => {
+                        self.emit(Event::Created(None));
+                        return Err(e);
+                    }
+                };
                 let t = Thread { kind: Kind::Group, id };
-                self.reload_group(id).await?;
-                self.store.ensure_conv(t)?;
+                // Made it is, even if what it looks like does not arrive.
+                let _ = self.reload_group(id).await.inspect_err(quiet);
                 self.store.start(t)?;
                 self.show_lists();
-                self.emit(Event::Opened(t));
+                self.emit(Event::Created(Some(t)));
                 Ok(())
             }
             Cmd::ChangeGroup(id, change) => {
@@ -1524,10 +1738,18 @@ impl Ctx {
                     return Ok(());
                 }
                 self.reload_group(id).await?;
+                self.crowds.borrow_mut().remove(&id);
                 self.members(id).await
             }
             Cmd::Reconnect => {
-                self.reconnect.notify_one();
+                // Not `notify_one`, which would end the connection being made once it stands.
+                self.reconnect.notify_waiters();
+                Ok(())
+            }
+            Cmd::Woke => {
+                if self.store.get("replaced").as_deref() != Some("1") {
+                    self.reconnect.notify_waiters();
+                }
                 Ok(())
             }
         }
@@ -1536,13 +1758,19 @@ impl Ctx {
     async fn open_thread(&self, t: Thread) -> Result<()> {
         let local = self.store.page(t, None, PAGE)?;
         let enough = local.len() as u32 == PAGE || t.kind == Kind::User;
-        // Nothing to bridge to in a group that was empty so far.
-        let bridge = !local.is_empty();
-        self.emit(Event::Page { thread: t, msgs: local, older: false, end: t.kind == Kind::User && !enough });
-        let pull = t.kind == Kind::Group && self.api().is_some();
-        if pull && self.pull_group(t, 0, bridge).await.inspect_err(quiet).unwrap_or(0) > 0 {
+        // Up to where there is no hole: before what was missed, or else the newest here.
+        let gap = format!("gap:{}", t.id);
+        let whole = self.store.get(&gap).and_then(|s| s.parse().ok());
+        let whole = whole.or_else(|| local.iter().rev().find(|m| m.id != 0).map(|m| m.ts));
+        self.emit(Event::Page { thread: t, msgs: local, before: None, end: t.kind == Kind::User && !enough });
+        if t.kind == Kind::User || self.api().is_none() {
+            return Ok(());
+        }
+        let Ok(new) = self.pull_group(t, 0, whole).await.inspect_err(quiet) else { return Ok(()) };
+        self.store.set(&gap, "")?;
+        if new > 0 {
             let msgs = self.store.page(t, None, PAGE)?;
-            self.emit(Event::Page { thread: t, msgs, older: false, end: false });
+            self.emit(Event::Page { thread: t, msgs, before: None, end: false });
             self.show_conv(t);
         }
         Ok(())
@@ -1552,33 +1780,37 @@ impl Ctx {
         let mut msgs = self.store.page(t, Some((ts, id)), PAGE)?;
         let can_pull = t.kind == Kind::Group && self.api().is_some();
         if (msgs.len() as u32) < PAGE && can_pull && !self.drained.borrow().contains(&t.id) {
-            let oldest = msgs.first().map_or(id, |m| m.id);
+            let oldest = msgs.first().map_or((ts, id), |m| (m.ts, m.id));
             // Without the network, what is stored still gets shown.
-            let _ = self.pull_group(t, oldest, false).await.inspect_err(quiet);
+            if let Some(from) = self.store.server_id(t, oldest)? {
+                let _ = self.pull_group(t, from, None).await.inspect_err(quiet);
+            }
             msgs = self.store.page(t, Some((ts, id)), PAGE)?;
         }
         let end = (msgs.len() as u32) < PAGE && (!can_pull || self.drained.borrow().contains(&t.id));
-        self.emit(Event::Page { thread: t, msgs, older: true, end });
+        self.emit(Event::Page { thread: t, msgs, before: Some((ts, id)), end });
         Ok(())
     }
 
-    /// Fetches group history into the store and returns how many messages were new. `bridge` goes on until it meets
-    /// what is stored already, so no hole is left in between.
-    async fn pull_group(&self, t: Thread, before: u64, bridge: bool) -> Result<usize> {
+    /// Fetches group history into the store and returns how many messages were new. Goes on until it meets the time
+    /// given, so no hole is left in between, or else until something new came.
+    async fn pull_group(&self, t: Thread, before: u64, meet: Option<i64>) -> Result<usize> {
         let (mut cursor, mut sum) = (before, 0);
-        for _ in 0..if bridge { 10 } else { 4 } {
-            let (new, all, next) = self.pull_group_page(t, cursor).await?;
+        // shortcut: 40 pages of 50; a group that went on for longer while we were away keeps a hole.
+        for _ in 0..if meet.is_some() { 40 } else { 4 } {
+            let (new, oldest, next) = self.pull_group_page(t, cursor).await?;
             sum += new;
+            let more = meet.map_or(new == 0, |ts| oldest > ts);
             match next {
-                Some(next) if next != cursor && (new == 0 || (bridge && new == all)) => cursor = next,
+                Some(next) if next != cursor && more => cursor = next,
                 _ => break,
             }
         }
         Ok(sum)
     }
 
-    /// One request. Returns how many messages were new, how many came and, when more exist, where to go on.
-    async fn pull_group_page(&self, t: Thread, before: u64) -> Result<(usize, usize, Option<u64>)> {
+    /// One request. Returns how many messages were new, the time of the oldest and, when more exist, where to go on.
+    async fn pull_group_page(&self, t: Thread, before: u64) -> Result<(usize, i64, Option<u64>)> {
         let api = self.need_api()?;
         let old = before != 0 && self.archive.borrow().contains(&t.id);
         let v = match api.group_history(t.id, before, old).await {
@@ -1599,16 +1831,17 @@ impl Ctx {
         }
         let me = self.me.get();
         let raw = v["groupMsgs"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let new = self.store.batch(|s| {
-            let mut n = 0;
+        let (new, oldest) = self.store.batch(|s| {
+            let (mut n, mut oldest) = (0, i64::MAX);
             for (t, m) in raw.iter().filter_map(|r| parse_message(r, Kind::Group, me)) {
                 if let Ok(m) = m {
+                    oldest = oldest.min(m.ts);
                     n += s.put_msg(t, &m, false)? as usize;
                 }
             }
-            Ok(n)
+            Ok((n, oldest))
         })?;
-        Ok((new, raw.len(), Some(id_of(&v["lastMsgId"])).filter(|id| more && *id != 0)))
+        Ok((new, oldest, Some(id_of(&v["lastMsgId"])).filter(|id| more && *id != 0)))
     }
 
     /// Stores and shows an outgoing message before the network is involved.
@@ -1986,6 +2219,7 @@ impl Ctx {
 
     async fn reload_requests(&self) -> Result<()> {
         let list = self.need_api()?.requests().await?;
+        *self.asked.borrow_mut() = list.clone();
         self.emit(Event::Requests(list));
         Ok(())
     }
@@ -2035,13 +2269,26 @@ impl Ctx {
                     self.show_lists();
                     return Ok(());
                 }
-                self.reload_group(id).await
+                self.reload_group(id).await?;
+                self.crowds.borrow_mut().remove(&id);
+                if self.opened.get() == Some(Thread { kind: Kind::Group, id }) {
+                    self.members(id).await?;
+                }
+                Ok(())
             }
             _ => Ok(()),
         }
     }
 
     async fn members(&self, group: u64) -> Result<()> {
+        let known = |c: &Crowd| {
+            let (list, deputies) = (c.list.clone(), c.deputies.clone());
+            self.emit(Event::Members { group, list, owner: c.owner, deputies });
+            c.at.elapsed() < Duration::from_secs(600)
+        };
+        if self.crowds.borrow().get(&group).is_some_and(known) {
+            return Ok(());
+        }
         let Some(api) = self.api() else { return Ok(()) };
         let Some(info) = api.groups(&[group]).await?.pop() else { return Ok(()) };
         let mut list = Vec::with_capacity(info.members.len());
@@ -2049,7 +2296,13 @@ impl Ctx {
             list.extend(api.members(chunk).await?);
         }
         list.sort_by_cached_key(|c| c.name.to_lowercase());
-        self.emit(Event::Members { group, list, owner: info.owner, deputies: info.deputies });
+        let crowd = Crowd { at: Instant::now(), list, owner: info.owner, deputies: info.deputies };
+        known(&crowd);
+        let mut crowds = self.crowds.borrow_mut();
+        if crowds.len() >= 8 {
+            crowds.clear();
+        }
+        crowds.insert(group, crowd);
         Ok(())
     }
 

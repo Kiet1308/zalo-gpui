@@ -57,6 +57,13 @@ pub fn is_photo(path: &Path) -> bool {
     matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp") && imagesize::size(path).is_ok()
 }
 
+/// As listed by the server and in its events.
+pub fn hidden_threads(v: &Value) -> Vec<Thread> {
+    let kind = |e: &Value| if int_of(&e["is_group"]) == 1 { Kind::Group } else { Kind::User };
+    let list = v.as_array().into_iter().flatten();
+    list.map(|e| Thread { kind: kind(e), id: id_of(&e["thread_id"]) }).filter(|t| t.id != 0).collect()
+}
+
 pub struct Uploaded {
     pub params: Map<String, Value>,
     /// Non-image uploads finish over the socket, under this id.
@@ -231,21 +238,61 @@ impl Api {
         self.post("conversation", "/api/pinconvers/updatev2", p).await.map(drop)
     }
 
-    pub async fn mute(&self, t: Thread, on: bool) -> Result<()> {
-        let p = json!({ "toid": t.id.to_string(), "duration": -1, "action": if on { 1 } else { 3 },
-            "startTime": now_ms() / 1000, "muteType": if t.kind == Kind::Group { 2 } else { 1 },
-            "imei": &*self.client.imei });
+    /// For so many seconds; -1 is until further notice and 0 ends it.
+    pub async fn mute(&self, t: Thread, secs: i64) -> Result<()> {
+        let p = json!({ "toid": t.id.to_string(), "duration": if secs == 0 { -1 } else { secs },
+            "action": if secs == 0 { 3 } else { 1 }, "startTime": now_ms() / 1000,
+            "muteType": if t.kind == Kind::Group { 2 } else { 1 }, "imei": &*self.client.imei });
         self.post("profile", "/api/social/profile/setmute", p).await.map(drop)
     }
 
-    pub async fn muted(&self) -> Result<Vec<Thread>> {
+    /// Conversations and when each gets loud again, in seconds. 1 is never.
+    pub async fn muted(&self) -> Result<Vec<(Thread, i64)>> {
         let v = self.get("profile", "/api/social/profile/getmute", Some(json!({ "imei": &*self.client.imei }))).await?;
         let pick = |k: &str, kind| {
             let list = v[k].as_array().cloned().unwrap_or_default();
-            list.into_iter().map(move |e| Thread { kind, id: id_of(&e["id"]) })
+            list.into_iter().map(move |e| {
+                let (start, secs) = (int_of(&e["startTime"]), int_of(&e["duration"]));
+                (Thread { kind, id: id_of(&e["id"]) }, if secs < 0 { 1 } else { start + secs })
+            })
         };
+        let now = now_ms() as i64 / 1000;
         let all = pick("chatEntries", Kind::User).chain(pick("groupChatEntries", Kind::Group));
-        Ok(all.filter(|t| t.id != 0).collect())
+        Ok(all.filter(|(t, until)| t.id != 0 && (*until == 1 || *until > now)).collect())
+    }
+
+    /// The hidden conversations, and the MD5 of the PIN that shows them.
+    pub async fn hidden(&self) -> Result<(String, Vec<Thread>)> {
+        let p = json!({ "imei": &*self.client.imei });
+        let v = self.get("conversation", "/api/hiddenconvers/get-all", Some(p)).await?;
+        Ok((str_of(&v["pin"]), hidden_threads(&v["threads"])))
+    }
+
+    pub async fn hide(&self, t: Thread, on: bool) -> Result<()> {
+        let list = json!([{ "thread_id": t.id.to_string(), "is_group": (t.kind == Kind::Group) as u8 }]).to_string();
+        let (add, del) = if on { (list, "[]".into()) } else { ("[]".to_owned(), list) };
+        let p = json!({ "add_threads": add, "del_threads": del, "imei": &*self.client.imei });
+        self.post("conversation", "/api/hiddenconvers/add-remove", p).await.map(drop)
+    }
+
+    pub async fn set_pin(&self, md5: &str) -> Result<()> {
+        let p = json!({ "new_pin": md5, "imei": &*self.client.imei });
+        self.get("conversation", "/api/hiddenconvers/update-pin", Some(p)).await.map(drop)
+    }
+
+    pub async fn archived(&self) -> Result<Vec<Thread>> {
+        let p = json!({ "version": 1, "imei": &*self.client.imei });
+        let v = self.get("label", "/api/archivedchat/list", Some(p)).await?;
+        let list = v["items"].as_array().into_iter().flatten();
+        let kind = |e: &Value| if int_of(&e["type"]) == 1 { Kind::Group } else { Kind::User };
+        Ok(list.map(|e| Thread { kind: kind(e), id: id_of(&e["id"]) }).filter(|t| t.id != 0).collect())
+    }
+
+    pub async fn archive(&self, t: Thread, on: bool) -> Result<()> {
+        let ids = json!([{ "id": t.id.to_string(), "type": (t.kind == Kind::Group) as u8 }]);
+        let p = json!({ "actionType": if on { 0 } else { 1 }, "ids": ids, "version": now_ms(),
+            "imei": &*self.client.imei });
+        self.post("label", "/api/archivedchat/update", p).await.map(drop)
     }
 
     // ---- history ----
@@ -356,12 +403,25 @@ impl Api {
                 p[key] = id.clone();
                 let sealed = self.seal(&p)?;
                 let url = self.client.url(&base, &[("type", if group { "11" } else { "2" }), ("params", &sealed)])?;
-                let part = Part::bytes(buf).file_name(name.clone()).mime_str("application/octet-stream")?;
-                let req = self.client.http.post(url).timeout(Duration::from_secs(300));
-                let req = req.multipart(Form::new().part("chunkContent", part));
+                let name = &name;
                 group_of.push(async move {
-                    let res = req.send().await?.error_for_status()?;
-                    open(&self.acc.secret, &res.bytes().await?)
+                    let mut tries = 0;
+                    // One lost part must not cost the whole file.
+                    loop {
+                        tries += 1;
+                        let part = Part::bytes(buf.clone()).file_name(name.clone());
+                        let part = part.mime_str("application/octet-stream")?;
+                        let req = self.client.http.post(url.clone()).timeout(Duration::from_secs(300));
+                        let got = async {
+                            let res = req.multipart(Form::new().part("chunkContent", part)).send().await?;
+                            res.error_for_status()?.bytes().await
+                        };
+                        match got.await {
+                            Ok(bytes) => return open(&self.acc.secret, &bytes),
+                            Err(e) if tries == 4 => return Err(e.into()),
+                            Err(_) => tokio::time::sleep(Duration::from_secs(tries * 2)).await,
+                        }
+                    }
                 });
             }
             let done = |v: &Value, k: &str| !v[k].is_null() && str_of(&v[k]) != "-1";

@@ -102,6 +102,8 @@ enum Attach {
         name: Entity<InputState>,
         _sub: Subscription,
     },
+    /// A recording and its length in milliseconds.
+    Voice(PathBuf, u32),
     /// A pasted picture being converted.
     Busy(u64),
 }
@@ -173,6 +175,8 @@ pub struct Chat {
     /// The user chose plain text for the long text now in the composer.
     plain: bool,
     reply: Option<Message>,
+    /// The message a draft answers, until it is there.
+    want_reply: u64,
     menu: Option<(Point<Pixels>, u64, u64)>,
     panel: Option<Panel>,
     viewer: Option<Viewer>,
@@ -231,6 +235,7 @@ impl Chat {
                     Ask::Sync => this.model.update(cx, |m, cx| m.start_sync(cx)),
                     Ask::Reply { id, cli } => {
                         this.reply = this.timeline.read(cx).message(*id, *cli).cloned();
+                        this.keep(cx);
                         this.focus(window, cx);
                     }
                 }
@@ -279,9 +284,11 @@ impl Chat {
                 Attach::Video { path, size, .. } => Attach::Video { path, size, plain: true },
                 f => f,
             }),
+            Kept::Voice(path, ms) => path.is_file().then_some(Attach::Voice(path, ms)),
             Kept::Text { name, text } => Some(Attach::text(text, name, window, cx)),
         });
         let files = files.collect();
+        let want_reply = model.read(cx).drafts.get(&thread).map_or(0, |d| d.reply);
         Self {
             model,
             thread,
@@ -293,6 +300,7 @@ impl Chat {
             send_when_ready: false,
             plain: false,
             reply: None,
+            want_reply,
             menu: None,
             panel: None,
             viewer: None,
@@ -329,8 +337,10 @@ impl Chat {
     }
 
     /// Lets go of the shared field. Nothing that happens in it counts for this conversation any more.
-    pub fn leave(&mut self) {
+    pub fn leave(&mut self, cx: &mut Context<Self>) {
         self.live = false;
+        // Nothing said is thrown away, and no microphone stays open.
+        self.end_recording(false, cx);
     }
 
     fn head(&self, cx: &App) -> Head {
@@ -397,6 +407,12 @@ impl Chat {
                     self.typing = None;
                 }
                 self.timeline.update(cx, |t, cx| t.apply(e, cx));
+                if self.want_reply != 0 && self.reply.is_none() {
+                    self.reply = self.timeline.read(cx).message(self.want_reply, 0).cloned();
+                }
+                if self.reply.is_some() {
+                    self.want_reply = 0;
+                }
             }
         }
         cx.notify();
@@ -409,15 +425,16 @@ impl Chat {
             cx.notify();
             return true;
         }
-        let inner = self.group.as_ref().is_some_and(|g| g.update(cx, |g, cx| g.dismiss(cx)));
+        let members = self.side == Some(Side::Members);
+        let inner = members && self.group.as_ref().is_some_and(|g| g.update(cx, |g, cx| g.dismiss(cx)));
         let closed = inner
             || self.reacts.take().is_some()
-            || self.recording.take().is_some()
             || self.forward.take().is_some()
             || self.menu.take().is_some()
             || self.finder.take().is_some()
             || !std::mem::take(&mut self.suggest).is_empty()
             || self.panel.take().is_some()
+            || self.recording.take().is_some()
             || self.reply.take().is_some()
             || self.side.take().is_some();
         cx.notify();
@@ -580,7 +597,8 @@ impl Chat {
                                     cx.notify();
                                     match &this.recording {
                                         Some(Recording::On { recorder, .. }) if recorder.since.elapsed() > LONGEST => {
-                                            this.end_recording(cx);
+                                            // Not sent by itself: the microphone may have been forgotten.
+                                            this.end_recording(false, cx);
                                             false
                                         }
                                         Some(Recording::On { .. }) => true,
@@ -607,8 +625,11 @@ impl Chat {
         cx.notify();
     }
 
-    /// Sends what was recorded.
-    fn end_recording(&mut self, cx: &mut Context<Self>) {
+    /// Sends what was recorded, or puts it with the files to be sent.
+    fn end_recording(&mut self, send: bool, cx: &mut Context<Self>) {
+        if !matches!(self.recording, Some(Recording::On { .. })) {
+            return;
+        }
         let Some(Recording::On { recorder, .. }) = self.recording.take() else { return };
         // A slip of the finger.
         if recorder.since.elapsed() < Duration::from_millis(700) {
@@ -620,20 +641,35 @@ impl Chat {
             let length = recorder.finish(&path)?;
             Ok::<_, String>((path, length))
         });
+        let (model, thread) = (self.model.clone(), self.thread);
+        // Goes on without this view, when another conversation is opened meanwhile.
         cx.spawn(async move |this, cx| {
             let saved = save.await;
-            this.update(cx, |this, cx| {
+            let (path, ms) = match saved {
+                Ok((path, length)) => (path, length.as_millis() as u32),
+                Err(e) => return model.update(cx, |m, cx| m.notify_user(e, cx)),
+            };
+            if send {
+                model.update(cx, |m, _| m.send(Cmd::SendVoice(thread, path.clone(), ms)));
+            }
+            let here = this.update(cx, |this, cx| {
                 this.recording = None;
-                match saved {
-                    Ok((path, length)) => {
-                        this.cmd(Cmd::SendVoice(this.thread, path, length.as_millis() as u32), cx);
-                        this.timeline.update(cx, |t, cx| t.follow_end(cx));
-                    }
-                    Err(e) => this.complain(e, cx),
+                if send {
+                    this.timeline.update(cx, |t, cx| t.follow_end(cx));
+                } else if this.live {
+                    this.files.push(Attach::Voice(path.clone(), ms));
+                    this.keep(cx);
                 }
                 cx.notify();
-            })
-            .ok();
+                this.live
+            });
+            if !send && !here.unwrap_or(false) {
+                model.update(cx, |m, cx| {
+                    m.keep_file(thread, Kept::Voice(path, ms), cx);
+                    let name = m.describe(thread).0;
+                    m.notify_user(format!("Bản ghi âm còn ở phần soạn tin của {name}"), cx);
+                });
+            }
         })
         .detach();
         cx.notify();
@@ -661,7 +697,7 @@ impl Chat {
                 cx.notify();
             }))
             .child(self.button("record-send", "send", true, cx, |this, _, window, cx| {
-                this.end_recording(cx);
+                this.end_recording(true, cx);
                 this.focus(window, cx);
             }))
             .into_any_element()
@@ -729,15 +765,21 @@ impl Chat {
         .detach();
     }
 
+    /// The `@name` the caret is in: where it starts, and what there is of it.
+    fn mention_here(&self, cx: &App) -> Option<(usize, String)> {
+        let input = self.input.read(cx);
+        let value = input.value();
+        let (at, query) = value.get(..input.cursor()).and_then(text::mention_query)?;
+        Some((at, query.to_owned()))
+    }
+
     fn find_mention(&mut self, cx: &mut Context<Self>) {
         self.suggest.clear();
         if self.thread.kind == Kind::User || self.members.is_empty() {
             return;
         }
-        let input = self.input.read(cx);
-        let (value, cursor) = (input.value(), input.cursor());
-        let Some((at, query)) = value.get(..cursor).and_then(text::mention_query) else { return };
-        let query = text::fold(query);
+        let Some((at, query)) = self.mention_here(cx) else { return };
+        let query = text::fold(&query);
         let inner = format!(" {query}");
         let hit = |name: &str| name.starts_with(&query) || name.contains(&inner);
         let hits = self.members.iter().filter(|m| hit(&text::fold(&m.name)));
@@ -759,6 +801,9 @@ impl Chat {
     fn accept_mention(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.suggest_at;
         self.suggest.clear();
+        if self.mention_here(cx).is_none_or(|(here, _)| here != at) {
+            return cx.notify();
+        }
         self.input.update(cx, |i, cx| {
             let end = i.cursor();
             i.set_selected_range(at..end, cx);
@@ -796,7 +841,11 @@ impl Chat {
             return;
         }
         if let Some((_, name)) = self.suggest.get(self.pick).cloned() {
-            return self.accept_mention(&name, window, cx);
+            if self.mention_here(cx).is_some_and(|(at, _)| at == self.suggest_at) {
+                return self.accept_mention(&name, window, cx);
+            }
+            // The caret has left the name.
+            self.suggest.clear();
         }
         let text = self.input.read(cx).value().trim().to_owned();
         if text::length(&text) > LONG && !self.plain {
@@ -818,6 +867,7 @@ impl Chat {
                         Err(e) => return self.complain(format!("Không tạo được tệp {name}: {e}"), cx),
                     }
                 }
+                Attach::Voice(path, ms) => self.cmd(Cmd::SendVoice(self.thread, path.clone(), *ms), cx),
                 Attach::Busy(_) => {}
             }
         }
@@ -869,9 +919,11 @@ impl Chat {
             Attach::File(p, _) | Attach::Video { path: p, plain: false, .. } => Some(Kept::File(p.clone())),
             Attach::Video { path, .. } => Some(Kept::Plain(path.clone())),
             Attach::Text { text, name, .. } => Some(Kept::Text { name: name.read(cx).value(), text: text.clone() }),
+            Attach::Voice(path, ms) => Some(Kept::Voice(path.clone(), *ms)),
             Attach::Busy(_) => None,
         });
-        let draft = Draft { files: files.collect(), text: self.input.read(cx).value() };
+        let reply = self.reply.as_ref().map_or(self.want_reply, |m| m.id);
+        let draft = Draft { files: files.collect(), text: self.input.read(cx).value(), reply };
         self.model.update(cx, |m, cx| m.keep_draft(self.thread, draft, cx));
     }
 
@@ -977,6 +1029,7 @@ impl Chat {
     fn paste_picture(&mut self, image: gpui::Image, window: &mut Window, cx: &mut Context<Self>) {
         use gpui::ImageFormat::*;
         let tag = zalo_core::now_ms() + self.files.len() as u64;
+        let (model, thread) = (self.model.clone(), self.thread);
         self.files.push(Attach::Busy(tag));
         cx.notify();
         let written = cx.background_spawn(async move {
@@ -991,10 +1044,12 @@ impl Chat {
             write_temp(&format!("anh-{tag}.{ext}"), &bytes).ok()
         });
         cx.spawn_in(window, async move |this, cx| {
-            let file = written.await.and_then(Attach::file);
-            this.update_in(cx, |this, window, cx| {
+            let path = written.await;
+            let file = path.clone().and_then(Attach::file);
+            let here = this.update_in(cx, |this, window, cx| {
                 // Removed by the user in the meantime.
-                let Some(i) = this.files.iter().position(|f| matches!(f, Attach::Busy(t) if *t == tag)) else { return };
+                let at = this.files.iter().position(|f| matches!(f, Attach::Busy(t) if *t == tag));
+                let Some(i) = at else { return true };
                 match file {
                     Some(f) => this.files[i] = f,
                     None => {
@@ -1005,12 +1060,23 @@ impl Chat {
                 }
                 this.keep(cx);
                 let busy = this.files.iter().any(|f| matches!(f, Attach::Busy(_)));
-                if !busy && std::mem::take(&mut this.send_when_ready) {
+                if !busy && this.live && std::mem::take(&mut this.send_when_ready) {
                     this.send(window, cx);
                 }
                 cx.notify();
-            })
-            .ok();
+                this.live
+            });
+            // Another conversation was opened meanwhile.
+            if let Some(path) = path.filter(|_| !here.unwrap_or(false)) {
+                cx.update(|_, cx| {
+                    model.update(cx, |m, cx| {
+                        m.keep_file(thread, Kept::File(path), cx);
+                        let name = m.describe(thread).0;
+                        m.notify_user(format!("Ảnh vừa dán còn ở phần soạn tin của {name}, chưa gửi"), cx);
+                    })
+                })
+                .ok();
+            }
         })
         .detach();
     }
@@ -1343,6 +1409,8 @@ impl Chat {
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.files.remove(i);
+                    // What waited for it is not to be sent by the next picture.
+                    this.send_when_ready &= this.files.iter().any(|f| matches!(f, Attach::Busy(_)));
                     this.keep(cx);
                     this.focus(window, cx);
                     cx.notify();
@@ -1373,6 +1441,11 @@ impl Chat {
                             .into_any_element()
                     }
                 },
+                Attach::Voice(_, ms) => card()
+                    .child(icon("mic", 24., c.accent))
+                    .child(format!("Tin thoại {}", text::minutes(Duration::from_millis(*ms as u64))))
+                    .child(remove)
+                    .into_any_element(),
                 Attach::Video { path, size, plain } => {
                     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                     let other = if *plain { "Gửi dạng video" } else { "Gửi dạng tệp" };
@@ -1784,7 +1857,8 @@ impl Render for Chat {
                 let panel = div().w(px(264.)).flex_none().h_full().child(view);
                 // In a narrow window it lies over the chat instead of squeezing it.
                 let narrow = window.viewport_size().width < px(900.);
-                panel.when(narrow, |d| d.absolute().right_0().top_0().occlude().shadow_lg())
+                // Below the buttons that close it.
+                panel.when(narrow, |d| d.absolute().right_0().top(px(60.)).bottom_0().h_auto().occlude().shadow_lg())
             }))
             .children(menu)
             .children(reacts)

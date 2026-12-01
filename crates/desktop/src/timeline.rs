@@ -312,7 +312,9 @@ impl Timeline {
 
     pub fn apply(&mut self, e: ChatEvent, cx: &mut Context<Self>) {
         match e {
-            ChatEvent::Page { msgs, older: true, end } => {
+            // Asked for by a view that has moved elsewhere since.
+            ChatEvent::Page { before: Some(at), .. } if self.oldest() != Some(at) => self.loading = false,
+            ChatEvent::Page { msgs, before: Some(_), end } => {
                 self.loading = false;
                 self.end = end;
                 let older = build(msgs);
@@ -324,21 +326,19 @@ impl Timeline {
                 if n > 0 {
                     self.remeasure(n - 1);
                 }
+                self.mark_unread(false, cx);
             }
             // The newest messages do not belong in a stretch that ends before them.
             ChatEvent::Page { .. } if self.loaded && self.detached => return,
-            // A refresh from the server: keep the scroll position, add what is new.
-            ChatEvent::Page { msgs, end, .. } if self.loaded => {
-                self.end &= end;
-                msgs.into_iter().for_each(|m| self.insert(m));
-            }
+            // A refresh from the server after what was missed has been fetched.
+            ChatEvent::Page { msgs, .. } if self.loaded => self.refresh(msgs),
             ChatEvent::Page { msgs, end, .. } => {
                 self.loaded = true;
                 self.end = end;
                 self.items = build(msgs);
                 self.list.reset(self.items.len());
                 self.list.set_follow_mode(FollowMode::Tail);
-                self.mark_unread(cx);
+                self.mark_unread(true, cx);
             }
             ChatEvent::Newer { msgs, end } => {
                 self.newer = false;
@@ -383,6 +383,12 @@ impl Timeline {
                     self.follow_end(cx);
                 }
                 if live && msg.from != self.me(cx) {
+                    // Came while the window was in the background: the line shows where to go on reading.
+                    if !self.model.read(cx).window_active {
+                        self.unread_at.get_or_insert(msg.id);
+                    } else {
+                        self.unread_at = None;
+                    }
                     if self.list.is_following_tail() {
                         self.read(cx);
                     } else {
@@ -448,14 +454,51 @@ impl Timeline {
         cx.notify();
     }
 
-    /// Finds the first unread message, and starts there when there is a lot to read.
-    fn mark_unread(&mut self, cx: &App) {
+    /// Position of the oldest message here.
+    fn oldest(&self) -> Option<(i64, u64)> {
+        self.items.first().map(|i| (i.m.ts, i.m.id))
+    }
+
+    /// Takes over the newest messages as they are stored. What is here may end before them, and have holes.
+    fn refresh(&mut self, msgs: Vec<Message>) {
+        let Some(first) = msgs.first().map(|m| m.ts) else { return };
+        let top = self.list.logical_scroll_top();
+        let seen = self.items.get(top.item_ix).map(|i| (i.m.ts, i.m.id, i.m.cli_id));
+        let following = self.list.is_following_tail();
+        if let Some((ts, ..)) = seen.filter(|s| !following && s.0 < first) {
+            // Reading further up: that part stays, and the way down leads to the new one.
+            let keep = self.items.partition_point(|i| i.m.ts < first);
+            let gone = self.items.len() - keep;
+            self.items.truncate(keep);
+            self.list.splice(keep..keep + gone, 0);
+            self.detached = true;
+            let _ = ts;
+            return;
+        }
+        let older = self.items.first().is_some_and(|i| i.m.ts < first);
+        self.end &= !older;
+        self.items = build(msgs);
+        self.list.reset(self.items.len());
+        if following {
+            return self.list.set_follow_mode(FollowMode::Tail);
+        }
+        let at = seen.and_then(|(_, id, cli)| {
+            self.items.iter().position(|i| i.all().any(|m| if id != 0 { m.id == id } else { m.cli_id == cli }))
+        });
+        if let Some(item_ix) = at {
+            self.list.scroll_to(ListOffset { item_ix, ..top });
+        }
+    }
+
+    /// Finds the first unread message, and starts there when there is a lot to read. With more unread than loaded,
+    /// it goes on when older ones arrive.
+    fn mark_unread(&mut self, start: bool, cx: &App) {
         let me = self.me(cx);
-        let mut left = std::mem::take(&mut self.unread);
+        let mut left = self.unread;
         if left == 0 {
             return;
         }
-        let many = left >= 8;
+        let many = start && left >= 8;
         let mut at = None;
         for (i, item) in self.items.iter().enumerate().rev() {
             let theirs = item.all().filter(|m| m.from != me).count() as u32;
@@ -468,6 +511,9 @@ impl Timeline {
             }
         }
         let Some(at) = at else { return };
+        if left == 0 {
+            self.unread = 0;
+        }
         self.unread_at = Some(self.items[at].m.id);
         if many {
             self.list.scroll_to(ListOffset { item_ix: at, offset_in_item: px(0.) });
@@ -967,10 +1013,16 @@ impl Timeline {
             .child(
                 div().flex().flex_col().child(track).child(div().text_size(pt(11.5)).text_color(c.muted).child(time)),
             )
-            .when_some(now, |d, n| {
+            // Its place is kept free, so nothing moves under the mouse when it plays.
+            .map(|d| {
+                let speed = now.map_or(1., |n| n.rate);
                 d.child(
                     div()
                         .id(("voice-rate", ix))
+                        .when(now.is_none(), |d| d.invisible())
+                        .w(px(40.))
+                        .flex()
+                        .justify_center()
                         .px_2()
                         .py(px(2.))
                         .rounded_full()
@@ -978,7 +1030,7 @@ impl Timeline {
                         .text_size(pt(11.5))
                         .cursor_pointer()
                         .on_click(move |_, _, cx| rate.update(cx, |a, cx| a.next_rate(cx)))
-                        .child(format!("{}x", n.rate)),
+                        .child(format!("{speed}x")),
                 )
             })
             .children(self.bar(url, c, cx))

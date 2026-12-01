@@ -4,7 +4,11 @@
 //! So closing the window hands over to a fresh process that never loads the GPU: engine, tray and
 //! notifications only. Opening from the tray hands back the same way.
 
-use crate::model::{notification_text, thread_of_tag};
+use crate::{
+    model::{notification_text, thread_of_tag},
+    popup::{self, Note},
+    settings::Settings,
+};
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -25,6 +29,7 @@ use windows_sys::{
             Threading::{CreateMutexW, WaitForSingleObject},
         },
         UI::{
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
             Shell::{
                 NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
                 NOTIFYICONDATAW, Shell_NotifyIconW,
@@ -34,12 +39,12 @@ use windows_sys::{
     },
     core::w,
 };
-use zalo_core::{Cmd, Engine, Event, Thread, engine::Net};
+use zalo_core::{Cmd, Conv, Engine, Event, Thread, engine::Net};
 
 pub enum TrayEvent {
     Open,
-    /// The last notification was clicked.
-    OpenLast,
+    /// A notification was clicked.
+    OpenThread(Option<Thread>),
     /// The computer woke up.
     Wake,
     Quit,
@@ -48,6 +53,7 @@ pub enum TrayEvent {
 const CLASS: *const u16 = w!("ZaloGpuiTray");
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SHOW_APP: u32 = WM_APP + 2;
+const WM_POPUPS: u32 = WM_APP + 3;
 const ID_OPEN: usize = 1;
 const ID_QUIT: usize = 2;
 
@@ -117,37 +123,40 @@ pub fn start() -> async_channel::Receiver<TrayEvent> {
 /// Runs without a window until the user opens the app (`Some`) or quits (`None`).
 pub fn background(engine: &Rc<Engine>) -> Option<Option<Thread>> {
     let events = engine.events.clone();
+    let fetch = engine.fetcher();
+    let plain = |text| notify(Note { thread: None, title: "Zalo GPUI".into(), text, face: None });
     let notifier = std::thread::Builder::new().name("notify".into()).stack_size(256 << 10);
     let spawned = notifier.spawn(move || {
-        // Name, muted, unread.
-        let mut names: HashMap<Thread, (String, bool, u32)> = HashMap::new();
-        let total = |names: &HashMap<_, (String, bool, u32)>| {
-            unread(names.values().filter(|n| !n.1).map(|n| n.2).sum());
-        };
+        let mut convs: HashMap<Thread, Conv> = HashMap::new();
+        let total = |convs: &HashMap<_, Conv>| unread(convs.values().filter(|c| !c.quiet()).map(|c| c.unread).sum());
         let mut me = 0;
         while let Ok(e) = events.recv_blocking() {
             match e {
                 Event::Me(m) => me = m.id,
                 Event::Convs(list) => {
-                    names = list.into_iter().map(|c| (c.thread, (c.name, c.muted, c.unread))).collect();
-                    total(&names);
+                    convs = list.into_iter().map(|c| (c.thread, c)).collect();
+                    total(&convs);
                 }
                 Event::Conv(c) => {
-                    names.insert(c.thread, (c.name, c.muted, c.unread));
-                    total(&names);
+                    convs.insert(c.thread, c);
+                    total(&convs);
                 }
                 Event::Message { thread, msg, live: true } if msg.from != me => {
-                    let (name, muted, _) = names.get(&thread).cloned().unwrap_or_default();
-                    if !muted {
-                        *LAST.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread);
-                        let name = if name.is_empty() { msg.from_name.clone() } else { name };
-                        balloon(&name, &notification_text(thread, &msg));
+                    let conv = convs.get(&thread);
+                    if conv.is_some_and(|c| c.quiet()) {
+                        continue;
                     }
+                    let title = conv.map(|c| c.name.clone()).filter(|n| !n.is_empty());
+                    let face = conv.map(|c| c.avatar.clone()).filter(|u| !u.is_empty()).and_then(&fetch);
+                    notify(Note {
+                        thread: Some(thread),
+                        title: title.unwrap_or_else(|| msg.from_name.clone()),
+                        text: notification_text(thread, &msg),
+                        face,
+                    });
                 }
-                Event::Missed(n) => balloon("Zalo GPUI", &format!("{n} tin nhắn mới trong lúc mất kết nối")),
-                Event::Net(Net::Replaced) => {
-                    balloon("Zalo GPUI", "Tài khoản vừa được mở ở nơi khác, ở đây tạm dừng nhận tin");
-                }
+                Event::Missed(n) => plain(format!("{n} tin nhắn mới trong lúc mất kết nối")),
+                Event::Net(Net::Replaced) => plain("Tài khoản vừa được mở ở nơi khác, ở đây tạm dừng nhận tin".into()),
                 // Only the window can show the sign-in screen.
                 Event::NeedLogin(_) => post(WM_SHOW_APP),
                 _ => {}
@@ -162,9 +171,9 @@ pub fn background(engine: &Rc<Engine>) -> Option<Option<Thread>> {
     let engine = engine.clone();
     run(Box::new(move |e| {
         *slot.borrow_mut() = match e {
-            TrayEvent::Wake => return engine.send(Cmd::Reconnect),
+            TrayEvent::Wake => return engine.send(Cmd::Woke),
             TrayEvent::Open => Some(None),
-            TrayEvent::OpenLast => Some(*LAST.lock().unwrap_or_else(|e| e.into_inner())),
+            TrayEvent::OpenThread(t) => Some(t),
             TrayEvent::Quit => None,
         };
         // SAFETY: ends the message loop of this thread.
@@ -191,6 +200,22 @@ fn post(msg: u32) {
     }
 }
 
+/// Shows a notification and plays the sound, unless that is off.
+fn notify(note: Note) {
+    crate::settings::sound(Settings::load().quiet);
+    popup::show(note);
+}
+
+/// Has the tray thread look after the notifications.
+pub fn wake_popups() {
+    let hwnd = WINDOW.load(Ordering::Acquire);
+    if hwnd != 0 {
+        // SAFETY: posting to a window that is gone fails harmlessly.
+        unsafe { PostMessageW(hwnd as HWND, WM_POPUPS, 0, 0) };
+    }
+}
+
+/// What Windows offers, for when ours cannot be drawn.
 fn balloon(title: &str, body: &str) {
     let hwnd = WINDOW.load(Ordering::Acquire);
     if hwnd == 0 {
@@ -228,6 +253,8 @@ fn run(handler: Handler) {
     HANDLER.with(|h| *h.borrow_mut() = Some(handler));
     // SAFETY: the window class, window and icon are created, used and destroyed on this thread only.
     unsafe {
+        // Sharp notifications on large screens. Without the window nobody else has asked for it.
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let module = GetModuleHandleW(null());
         let class =
             WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: module, lpszClassName: CLASS, ..Default::default() };
@@ -289,7 +316,7 @@ pub fn remove_icon() {
     }
 }
 
-fn emit(e: TrayEvent) {
+pub fn emit(e: TrayEvent) {
     HANDLER.with(|h| {
         if let Some(f) = h.borrow().as_ref() {
             f(e);
@@ -301,11 +328,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_TRAY => match lp as u32 {
             WM_LBUTTONUP => emit(TrayEvent::Open),
-            NIN_BALLOONUSERCLICK => emit(TrayEvent::OpenLast),
+            NIN_BALLOONUSERCLICK => emit(TrayEvent::OpenThread(*LAST.lock().unwrap_or_else(|e| e.into_inner()))),
             WM_RBUTTONUP => menu(hwnd),
             _ => {}
         },
         WM_SHOW_APP => emit(TrayEvent::Open),
+        WM_POPUPS => {
+            for note in popup::run() {
+                *LAST.lock().unwrap_or_else(|e| e.into_inner()) = note.thread;
+                balloon(&note.title, &note.text);
+            }
+        }
         WM_POWERBROADCAST if wp as u32 == PBT_APMRESUMEAUTOMATIC => emit(TrayEvent::Wake),
         _ if msg != 0 && msg == TASKBAR.load(Ordering::Relaxed) => add_icon(hwnd),
         // SAFETY: forwards the unmodified arguments.

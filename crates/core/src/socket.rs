@@ -65,10 +65,10 @@ impl Writer {
         self.send(2, 1, &json!({ "eventId": now_ms() })).await
     }
 
-    /// Asks for the messages the server still queues for this account.
-    pub async fn request_recent(&mut self, req: u32, group: bool, last: u64) -> Result<()> {
+    /// Asks for the messages the server still queues for this account, after the action `last`.
+    pub async fn request_recent(&mut self, req: u32, group: bool, last: u64, first: bool) -> Result<()> {
         let last = if last == 0 { Value::Null } else { last.to_string().into() };
-        let data = json!({ "first": true, "lastId": last, "preIds": [], "req_id": format!("req_{req}") });
+        let data = json!({ "first": first, "lastId": last, "preIds": [], "req_id": format!("req_{req}") });
         self.send(if group { 511 } else { 510 }, 1, &data).await
     }
 

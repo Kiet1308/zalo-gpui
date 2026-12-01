@@ -3,12 +3,13 @@
 use crate::{
     model::Model,
     picker::{Done, Picker, Purpose},
+    shell::BAR,
     sidebar::{avatar, direct},
     theme::{appear, colors, icon, pt},
 };
 use gpui::{
     AnyElement, Context, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, Subscription, Window,
-    anchored, deferred, div, prelude::*, px, uniform_list,
+    anchored, deferred, div, point, prelude::*, px, uniform_list,
 };
 use gpui_base::input::{Input, InputEvent, InputState};
 use zalo_core::{Cmd, Contact, GroupChange, Thread};
@@ -24,6 +25,8 @@ pub struct GroupPanel {
     model: Entity<Model>,
     id: u64,
     pub members: Vec<Contact>,
+    /// The list has arrived at least once.
+    loaded: bool,
     owner: u64,
     deputies: Vec<u64>,
     menu: Option<(Point<Pixels>, u64)>,
@@ -38,6 +41,7 @@ impl GroupPanel {
             model,
             id,
             members: vec![],
+            loaded: false,
             owner: 0,
             deputies: vec![],
             menu: None,
@@ -50,7 +54,7 @@ impl GroupPanel {
     pub fn set(&mut self, mut list: Vec<Contact>, owner: u64, deputies: Vec<u64>, cx: &mut Context<Self>) {
         // Who runs the group comes first.
         list.sort_by_key(|c| (c.id != owner, !deputies.contains(&c.id)));
-        (self.members, self.owner, self.deputies) = (list, owner, deputies);
+        (self.members, self.owner, self.deputies, self.loaded) = (list, owner, deputies, true);
         cx.notify();
     }
 
@@ -254,8 +258,9 @@ impl Render for GroupPanel {
             |id: &'static str| div().id(id).px_3().py(px(5.)).rounded_md().cursor_pointer().hover(|s| s.opacity(0.85));
         let picker = self.picker.as_ref().map(|p| {
             let view = window.viewport_size();
-            let cover = div().w(view.width).h(view.height).child(p.0.clone());
-            deferred(anchored().position(Point::default()).child(cover)).with_priority(2)
+            // The title bar stays usable.
+            let cover = div().w(view.width).h(view.height - BAR).child(p.0.clone());
+            deferred(anchored().position(point(px(0.), BAR)).child(cover)).with_priority(2)
         });
         div()
             .size_full()
@@ -270,13 +275,12 @@ impl Render for GroupPanel {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(pt(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(format!("Thành viên ({})", self.members.len())),
-                    )
+                    .child(div().flex_1().text_size(pt(14.)).font_weight(FontWeight::SEMIBOLD).child(
+                        match self.loaded {
+                            true => format!("Thành viên ({})", self.members.len()),
+                            false => "Đang tải thành viên…".into(),
+                        },
+                    ))
                     .child(
                         tool("group-rename", "edit")
                             .on_click(cx.listener(|this, _, window, cx| this.start_rename(window, cx))),

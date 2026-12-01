@@ -14,6 +14,9 @@ mod logo;
 mod media;
 mod model;
 mod picker;
+mod pin;
+#[cfg(windows)]
+mod popup;
 mod settings;
 mod shell;
 mod sidebar;
@@ -45,7 +48,8 @@ fn main() {
             return;
         }
     }
-    let engine = match Engine::start(offline.clone().unwrap_or_else(model::data_dir), offline.is_some()) {
+    let dir = offline.clone().unwrap_or_else(model::data_dir);
+    let engine = match Engine::start(dir, offline.is_some(), has("--handoff")) {
         Ok(e) => Rc::new(e),
         Err(e) => return fatal(&format!("Không mở được dữ liệu: {e}")),
     };
@@ -97,6 +101,13 @@ fn main() {
         audio::init(engine.clone(), cx);
         let drafts = offline.is_none().then(|| model::data_dir().join("drafts.json"));
         let model = cx.new(|_| Model::new(engine.clone(), first, drafts));
+
+        let m = model.clone();
+        let audio = cx.global::<audio::AudioHandle>().0.clone();
+        cx.subscribe(&audio, move |_, _: &audio::Failed, cx| {
+            m.update(cx, |m, cx| m.notify_user("Không phát được tin nhắn thoại này", cx));
+        })
+        .detach();
 
         // Application wide, so they work no matter what has the focus.
         let m = model.clone();
@@ -176,8 +187,14 @@ fn main() {
             cx.spawn(async move |cx| {
                 while let Ok(e) = tray.recv().await {
                     cx.update(|cx| match e {
-                        tray::TrayEvent::Open | tray::TrayEvent::OpenLast => show(cx),
-                        tray::TrayEvent::Wake => m.read(cx).send(zalo_core::Cmd::Reconnect),
+                        tray::TrayEvent::Open => show(cx),
+                        tray::TrayEvent::OpenThread(t) => {
+                            show(cx);
+                            if let Some(t) = t {
+                                m.update(cx, |m, cx| m.select(t, cx));
+                            }
+                        }
+                        tray::TrayEvent::Wake => m.read(cx).send(zalo_core::Cmd::Woke),
                         tray::TrayEvent::Quit => {
                             tray::remove_icon();
                             cx.quit();

@@ -191,6 +191,15 @@ pub fn mentions(text: &str, people: &[(u64, String)]) -> Vec<(u64, usize, usize)
     out
 }
 
+/// Seconds until the next eight in the morning.
+pub fn until_eight() -> i64 {
+    use chrono::{Duration, Local, NaiveTime};
+    let now = Local::now().naive_local();
+    let eight = NaiveTime::from_hms_opt(8, 0, 0).unwrap_or_default();
+    let day = if now.time() < eight { now.date() } else { now.date() + Duration::days(1) };
+    (day.and_time(eight) - now).num_seconds().max(60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

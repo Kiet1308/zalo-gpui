@@ -8,7 +8,7 @@ use zalo_core::{Body, Cmd, Engine, Event, Kind, Thread, engine::Net};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let engine = Engine::start(PathBuf::from(&args[1]), false).expect("close the app first");
+    let engine = Engine::start(PathBuf::from(&args[1]), false, false).expect("close the app first");
     let (mut cloud, mut groups, mut online) = (0, vec![], false);
     let start = Instant::now();
     let wait = |limit: u64, f: &mut dyn FnMut(Event) -> bool| {

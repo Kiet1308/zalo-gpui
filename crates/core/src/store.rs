@@ -4,6 +4,26 @@ use crate::{Body, Contact, Conv, Kind, Media, Message, Result, Status, Thread};
 use rusqlite::{Connection, OptionalExtension, Row, functions::FunctionFlags, params};
 use std::path::{Path, PathBuf};
 
+/// What a conversation is marked as.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Flag {
+    Pinned,
+    Muted,
+    Hidden,
+    Archived,
+}
+
+impl Flag {
+    fn column(self) -> &'static str {
+        match self {
+            Flag::Pinned => "pinned",
+            Flag::Muted => "muted",
+            Flag::Hidden => "hidden",
+            Flag::Archived => "archived",
+        }
+    }
+}
+
 pub struct Store(Connection);
 
 const SCHEMA: &str = "
@@ -147,9 +167,10 @@ impl Store {
     }
 
     pub fn contacts(&self, kind: Kind) -> Result<Vec<Contact>> {
-        let mut q = self
-            .0
-            .prepare_cached("SELECT id, name, avatar, extra, friend FROM contact WHERE kind = ? AND friend = 1")?;
+        let mut q = self.0.prepare_cached(
+            "SELECT id, name, avatar, extra, friend FROM contact c WHERE kind = ? AND friend = 1
+             AND NOT EXISTS (SELECT 1 FROM conv v WHERE v.kind = c.kind AND v.id = c.id AND v.hidden)",
+        )?;
         let rows = q.query_map([kind as u8], contact_row)?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -200,31 +221,19 @@ impl Store {
         Ok(())
     }
 
-    fn set_flag(&self, column: &str, threads: &[Thread]) -> Result<()> {
-        self.batch(|s| {
-            s.0.execute(&format!("UPDATE conv SET {column} = 0"), [])?;
-            for t in threads {
-                s.ensure_conv(*t)?;
-                let sql = format!("UPDATE conv SET {column} = 1 WHERE kind = ? AND id = ?");
-                s.0.prepare_cached(&sql)?.execute(params![t.kind as u8, t.id as i64])?;
-            }
-            Ok(())
-        })
-    }
-
-    pub fn set_pinned(&self, threads: &[Thread]) -> Result<()> {
-        self.set_flag("pinned", threads)
-    }
-
-    pub fn flag(&self, t: Thread, pinned: Option<bool>, muted: Option<bool>) -> Result<()> {
-        let sql =
-            "UPDATE conv SET pinned = COALESCE(?3, pinned), muted = COALESCE(?4, muted) WHERE kind = ?1 AND id = ?2";
-        self.0.execute(sql, params![t.kind as u8, t.id as i64, pinned, muted])?;
+    pub fn flag(&self, t: Thread, flag: Flag, value: i64) -> Result<()> {
+        self.ensure_conv(t)?;
+        let sql = format!("UPDATE conv SET {} = ?3 WHERE kind = ?1 AND id = ?2", flag.column());
+        self.0.prepare_cached(&sql)?.execute(params![t.kind as u8, t.id as i64, value])?;
         Ok(())
     }
 
-    pub fn set_muted(&self, threads: &[Thread]) -> Result<()> {
-        self.set_flag("muted", threads)
+    /// Replaces a flag everywhere. `muted` takes when it ends, in seconds; 1 never does.
+    pub fn set_flags(&self, flag: Flag, list: &[(Thread, i64)]) -> Result<()> {
+        self.batch(|s| {
+            s.0.execute(&format!("UPDATE conv SET {0} = 0 WHERE {0} != 0", flag.column()), [])?;
+            list.iter().try_for_each(|(t, value)| s.flag(*t, flag, *value))
+        })
     }
 
     // ---- messages ----
@@ -356,6 +365,17 @@ impl Store {
         Ok(out)
     }
 
+    /// The id the server knows the message at this position by, or the next one after it that it knows. Our own
+    /// messages copied from the phone only carry the id they were sent under.
+    pub fn server_id(&self, t: Thread, from: (i64, u64)) -> Result<Option<u64>> {
+        let mut q = self.0.prepare_cached(
+            "SELECT id FROM msg INDEXED BY msg_ts WHERE kind = ? AND conv = ? AND (ts, id) >= (?, ?) AND id > 0
+             AND id != cli ORDER BY ts, id LIMIT 1",
+        )?;
+        let key = params![t.kind as u8, t.id as i64, from.0, from.1 as i64];
+        Ok(q.query_row(key, |r| Ok(r.get::<_, i64>(0)? as u64)).optional()?)
+    }
+
     pub fn last_incoming(&self, t: Thread, me: u64) -> Result<Option<Message>> {
         let key = params![t.kind as u8, t.id as i64, me as i64];
         Ok(self.0.prepare_cached(&last_incoming_sql())?.query_row(key, msg_row).optional()?)
@@ -446,7 +466,9 @@ impl Store {
     pub fn search(&self, needle: &str, limit: u32) -> Result<Vec<(Thread, Message)>> {
         let sql = format!(
             "SELECT {MSG_COLS}, kind, conv FROM (SELECT row, ts AS at FROM find WHERE instr(text, ?) ORDER BY at DESC LIMIT ?)
-             JOIN msg ON msg.rowid = row ORDER BY at DESC"
+             JOIN msg ON msg.rowid = row
+             WHERE NOT EXISTS (SELECT 1 FROM conv v WHERE v.kind = msg.kind AND v.id = msg.conv AND v.hidden)
+             ORDER BY at DESC"
         );
         let mut q = self.0.prepare_cached(&sql)?;
         let rows = q.query_map(params![crate::fold(needle), limit], |r| {
@@ -527,6 +549,12 @@ fn repair(db: &Connection) -> Result<()> {
              PRAGMA user_version = 2; COMMIT",
         )?;
     }
+    if done < 3 {
+        db.execute_batch(
+            "BEGIN; ALTER TABLE conv ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE conv ADD COLUMN archived INTEGER NOT NULL DEFAULT 0; PRAGMA user_version = 3; COMMIT",
+        )?;
+    }
     Ok(())
 }
 
@@ -565,11 +593,12 @@ const FIND_COPY: &str =
     AND id > 0 AND id != ?5 AND (id = cli OR ?5 = cli) LIMIT 1";
 
 const CONV_SELECT: &str = "SELECT v.kind, v.id, COALESCE(c.name, ''), COALESCE(c.avatar, ''), v.preview, v.last_ts,
-    v.unread, v.pinned, v.muted, (SELECT sender || ' ' || name FROM msg INDEXED BY msg_ts
+    v.unread, v.pinned, v.muted, v.hidden, v.archived, (SELECT sender || ' ' || name FROM msg INDEXED BY msg_ts
     WHERE kind = v.kind AND conv = v.id ORDER BY ts DESC, id DESC LIMIT 1) FROM conv v LEFT JOIN contact c ON c.kind = v.kind AND c.id = v.id";
 
 fn conv_row(r: &Row) -> rusqlite::Result<Conv> {
-    let last: String = r.get::<_, Option<_>>(9)?.unwrap_or_default();
+    let last: String = r.get::<_, Option<_>>(11)?.unwrap_or_default();
+    let muted: i64 = r.get(8)?;
     let (from, name) = last.split_once(' ').unwrap_or_default();
     Ok(Conv {
         last_from: from.parse::<i64>().unwrap_or(0) as u64,
@@ -581,7 +610,9 @@ fn conv_row(r: &Row) -> rusqlite::Result<Conv> {
         last_ts: r.get(5)?,
         unread: r.get(6)?,
         pinned: r.get(7)?,
-        muted: r.get(8)?,
+        muted: muted == 1 || muted > crate::now_ms() as i64 / 1000,
+        hidden: r.get(9)?,
+        archived: r.get(10)?,
     })
 }
 
@@ -722,6 +753,28 @@ mod tests {
     }
 
     #[test]
+    fn hidden_conversations_are_not_found() {
+        let s = store();
+        s.put_contact(Kind::User, &Contact { id: T.id, name: "A".into(), is_friend: true, ..Default::default() })
+            .unwrap();
+        s.put_msg(T, &msg(1, 1, 1, "xin chào"), false).unwrap();
+        assert_eq!((s.contacts(T.kind).unwrap().len(), s.search("chao", 5).unwrap().len()), (1, 1));
+        s.flag(T, Flag::Hidden, 1).unwrap();
+        assert_eq!((s.contacts(T.kind).unwrap().len(), s.search("chao", 5).unwrap().len()), (0, 0));
+        assert!(s.conv(T).unwrap().unwrap().quiet());
+    }
+
+    #[test]
+    fn mutes_end_by_themselves() {
+        let s = store();
+        let now = crate::now_ms() as i64 / 1000;
+        for (until, muted) in [(0, false), (1, true), (now + 60, true), (now - 60, false)] {
+            s.flag(T, Flag::Muted, until).unwrap();
+            assert_eq!(s.conv(T).unwrap().unwrap().muted, muted);
+        }
+    }
+
+    #[test]
     fn media_are_listed_by_kind_and_page() {
         let s = store();
         let put = |id: u64, body: Body| {
@@ -789,8 +842,8 @@ mod tests {
         assert_eq!(after, [10, 11, 12, 13, 14]);
         let before: Vec<u64> = s.page(T, Some((100, 10)), 3).unwrap().iter().map(|m| m.id).collect();
         assert_eq!(before, [7, 8, 9]);
-        s.flag(T, Some(true), None).unwrap();
-        s.flag(T, None, Some(true)).unwrap();
+        s.flag(T, Flag::Pinned, 1).unwrap();
+        s.flag(T, Flag::Muted, 1).unwrap();
         let c = s.conv(T).unwrap().unwrap();
         assert!(c.pinned && c.muted);
     }
@@ -865,7 +918,10 @@ mod tests {
             m.body = Body::Sticker { id: sticker, cate: 0, kind: 0 };
             s.put_msg(T, &m, false).unwrap();
         }
-        s.0.execute_batch("PRAGMA user_version = 0").unwrap();
+        s.0.execute_batch(
+            "ALTER TABLE conv DROP COLUMN hidden; ALTER TABLE conv DROP COLUMN archived; PRAGMA user_version = 0",
+        )
+        .unwrap();
         drop(s);
         let page = Store::open(&path).unwrap().page(T, None, 10).unwrap();
         assert_eq!(page.iter().map(|m| m.id).collect::<Vec<_>>(), [555, 9001, 600, 601]);
@@ -951,8 +1007,8 @@ mod tests {
         s.set_contacts(Kind::User, &[c(2, "B2")]).unwrap();
         assert_eq!(s.contacts(Kind::User).unwrap().len(), 1);
         assert_eq!(s.contact(Thread { kind: Kind::User, id: 1 }).unwrap().unwrap().name, "A");
-        s.set_pinned(&[T]).unwrap();
-        s.set_pinned(&[]).unwrap();
+        s.set_flags(Flag::Pinned, &[(T, 1)]).unwrap();
+        s.set_flags(Flag::Pinned, &[]).unwrap();
         assert!(!s.conv(T).unwrap().unwrap().pinned);
     }
 }

@@ -1,17 +1,20 @@
 //! Root view: sign-in screen, or the sidebar next to the open chat.
 
 use crate::{
+    audio::AudioHandle,
     chat::Chat,
     friend::{AddFriend, Close},
     model::{Changed, Dialog, Login, Model},
     picker::{Done, Picker, Purpose},
+    pin::PinDialog,
     settings,
     sidebar::Sidebar,
     theme::{Colors, appear, colors, icon, pt},
 };
 use gpui::{
-    AnyElement, AnyView, ClipboardItem, Context, Entity, Focusable, FontWeight, ObjectFit, Point, SharedString,
-    StyleRefinement, Subscription, Window, WindowControlArea, anchored, deferred, div, img, prelude::*, px, relative,
+    AnyElement, AnyView, ClipboardItem, Context, Entity, Focusable, FontWeight, ObjectFit, Pixels, SharedString,
+    StyleRefinement, Subscription, Window, WindowControlArea, anchored, deferred, div, img, point, prelude::*, px,
+    relative,
 };
 use gpui_base::{
     TextSelection, TextSelectionLayer,
@@ -19,9 +22,12 @@ use gpui_base::{
 };
 use std::collections::HashSet;
 use zalo_core::{
-    Cmd,
+    Cmd, Thread,
     engine::{Net, SyncState},
 };
+
+/// Height of the title bar, which nothing covers.
+pub const BAR: Pixels = px(34.);
 
 pub struct Shell {
     pub model: Entity<Model>,
@@ -31,7 +37,9 @@ pub struct Shell {
     /// Waiting for its first page; the previous chat stays on screen so switching does not flash.
     next: Option<(Entity<Chat>, Subscription)>,
     dialog: Option<(AnyView, Subscription)>,
-    _subs: [Subscription; 3],
+    /// The group being made.
+    making: Option<Entity<Picker>>,
+    _subs: [Subscription; 4],
 }
 
 impl Shell {
@@ -40,13 +48,14 @@ impl Shell {
         let subs = [
             cx.subscribe_in(&model, window, |this, model, e, window, cx| match e {
                 Changed::Select(t) => {
+                    cx.global::<AudioHandle>().0.clone().update(cx, |a, cx| a.stop(cx));
                     let input = this.composer.clone();
                     let chat = cx.new(|cx| Chat::new(model.clone(), input, *t, window, cx));
                     let ready = cx.observe_in(&chat, window, |this, chat, window, cx| {
                         if chat.read(cx).timeline.read(cx).loaded {
                             // The field changes hands at the moment the conversation on screen does.
                             if let Some(old) = this.chat.take() {
-                                old.update(cx, |c, _| c.leave());
+                                old.update(cx, |c, cx| c.leave(cx));
                             }
                             chat.update(cx, |c, cx| c.enter(window, cx));
                             this.chat = Some(chat);
@@ -61,17 +70,17 @@ impl Shell {
                         this.chat = None;
                         this.next = None;
                     }
-                    let unread: u32 = model.read(cx).rows.iter().filter(|r| !r.conv.muted).map(|r| r.conv.unread).sum();
+                    let unread = model.read(cx).unread();
                     title(unread, window);
                     cx.notify();
                 }
                 Changed::Lists => {
-                    let unread: u32 = model.read(cx).rows.iter().filter(|r| !r.conv.muted).map(|r| r.conv.unread).sum();
+                    let unread = model.read(cx).unread();
                     title(unread, window);
                 }
                 Changed::Dismiss => {
-                    if this.dialog.take().is_some() {
-                        cx.notify();
+                    if this.dialog.is_some() {
+                        return this.close_dialog(window, cx);
                     }
                     let chat = this.chat.clone();
                     let searching = this.sidebar.read(cx).search.focus_handle(cx).is_focused(window);
@@ -95,6 +104,7 @@ impl Shell {
                     }
                 }
                 Changed::Dialog(d) => this.open_dialog(*d, window, cx),
+                Changed::Created(made) => this.created(*made, window, cx),
                 Changed::Chat(..) | Changed::Transfers | Changed::FoundPhone => {}
             }),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -107,12 +117,20 @@ impl Shell {
                 });
             }),
             cx.observe_window_appearance(window, |_, window, cx| settings::apply_theme(window, cx)),
+            // Whatever had the keyboard is gone: what is typed next belongs into the message.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if this.dialog.is_none()
+                    && let Some(chat) = this.chat.clone()
+                {
+                    chat.update(cx, |c, cx| c.focus(window, cx));
+                }
+            }),
         ];
         settings::apply_theme(window, cx);
         let active = window.is_window_active();
         model.update(cx, |m, _| m.window_active = active);
         let composer = cx.new(|cx| Chat::field(window, cx));
-        Self { model, sidebar, chat: None, composer, next: None, dialog: None, _subs: subs }
+        Self { model, sidebar, chat: None, composer, next: None, dialog: None, making: None, _subs: subs }
     }
 
     fn open_dialog(&mut self, which: Dialog, window: &mut Window, cx: &mut Context<Self>) {
@@ -129,27 +147,59 @@ impl Shell {
                     named: true,
                 };
                 let view = cx.new(|cx| Picker::new(model, purpose, window, cx));
-                let sub = cx.subscribe(&view, |this, _, e: &Done, cx| {
-                    if let Done::Pick(list, name) = e {
+                let sub = cx.subscribe_in(&view, window, |this, view, e: &Done, window, cx| match e {
+                    // Stays until the group is there, so a failure costs nothing.
+                    Done::Pick(list, name) => {
                         let people = list.iter().map(|t| t.id).collect();
                         this.model.read(cx).send(Cmd::CreateGroup(name.clone(), people));
+                        view.update(cx, |v, cx| v.set_busy(true, cx));
+                        this.making = Some(view.clone());
                     }
-                    this.close_dialog(cx);
+                    Done::Cancel => this.close_dialog(window, cx),
                 });
                 (view.into(), sub)
             }
             Dialog::AddFriend => {
                 let view = cx.new(|cx| AddFriend::new(model, window, cx));
-                let sub = cx.subscribe(&view, |this, _, _: &Close, cx| this.close_dialog(cx));
+                let sub =
+                    cx.subscribe_in(&view, window, |this, _, _: &Close, window, cx| this.close_dialog(window, cx));
+                (view.into(), sub)
+            }
+            Dialog::Pin(t) => {
+                let view = cx.new(|cx| PinDialog::new(model, t, window, cx));
+                let sub =
+                    cx.subscribe_in(&view, window, |this, _, _: &Close, window, cx| this.close_dialog(window, cx));
                 (view.into(), sub)
             }
         });
         cx.notify();
     }
 
-    fn close_dialog(&mut self, cx: &mut Context<Self>) {
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dialog = None;
+        self.making = None;
+        if let Some(chat) = self.chat.clone() {
+            chat.update(cx, |c, cx| c.focus(window, cx));
+        }
         cx.notify();
+    }
+
+    /// A group was made, or could not be.
+    fn created(&mut self, made: Option<Thread>, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = self.making.take();
+        match (made, waiting) {
+            (Some(t), Some(_)) => {
+                self.close_dialog(window, cx);
+                self.model.update(cx, |m, cx| m.select(t, cx));
+            }
+            // Meanwhile something else is being written; that must not end up in the new group.
+            (Some(t), None) => self.model.update(cx, |m, cx| {
+                let name = m.describe(t).0;
+                m.notify_user(format!("Đã tạo nhóm {name}"), cx);
+            }),
+            (None, Some(picker)) => picker.update(cx, |p, cx| p.set_busy(false, cx)),
+            (None, None) => {}
+        }
     }
 
     fn sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -233,7 +283,7 @@ impl Shell {
     /// Our own title bar; the system still handles dragging, snapping and the three buttons.
     fn title_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
-        let unread: u32 = self.model.read(cx).rows.iter().filter(|r| !r.conv.muted).map(|r| r.conv.unread).sum();
+        let unread = self.model.read(cx).unread();
         let text: SharedString =
             if unread > 0 { format!("Zalo GPUI  ·  {unread} tin chưa đọc").into() } else { "Zalo GPUI".into() };
         let control = |id: &'static str, name: &'static str, area, danger: bool| {
@@ -251,7 +301,7 @@ impl Shell {
         };
         let max = if window.is_maximized() { "win-restore" } else { "win-max" };
         div()
-            .h(px(34.))
+            .h(BAR)
             .w_full()
             .flex_none()
             .flex()
@@ -469,24 +519,28 @@ impl Render for Shell {
         };
         let dialog = self.dialog.as_ref().map(|d| {
             let view = window.viewport_size();
-            let cover = div().w(view.width).h(view.height).child(d.0.clone());
-            deferred(anchored().position(Point::default()).child(cover)).with_priority(2)
+            let cover = div().w(view.width).h(view.height - BAR).child(d.0.clone());
+            deferred(anchored().position(point(px(0.), BAR)).child(cover)).with_priority(2)
         });
         base.children(dialog).when_some(notice, |d, text| {
+            // Above dialogs and photos, which are often what it is about.
             d.child(
-                div().absolute().top(px(112.)).left_0().w_full().flex().justify_center().child(appear(
-                    ("notice", text.len()),
-                    div()
-                        .max_w(px(520.))
-                        .px_4()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(c.text)
-                        .text_color(c.panel)
-                        .text_size(pt(13.))
-                        .shadow_lg()
-                        .child(text),
-                )),
+                deferred(
+                    div().absolute().top(px(112.)).left_0().w_full().flex().justify_center().child(appear(
+                        ("notice", text.len()),
+                        div()
+                            .max_w(px(520.))
+                            .px_4()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(c.text)
+                            .text_color(c.panel)
+                            .text_size(pt(13.))
+                            .shadow_lg()
+                            .child(text),
+                    )),
+                )
+                .with_priority(3),
             )
         })
     }

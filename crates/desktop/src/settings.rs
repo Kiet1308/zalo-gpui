@@ -23,6 +23,8 @@ pub struct Settings {
     pub scale: u32,
     /// No sound for new messages.
     pub quiet: bool,
+    /// No notifications on the screen.
+    pub no_popup: bool,
     /// Emoji used last, newest first.
     pub emoji: Vec<String>,
 }
@@ -58,6 +60,12 @@ pub fn set_scale(percent: u32, cx: &mut App) {
     s.save();
     theme::set_scale(percent);
     cx.refresh_windows();
+}
+
+pub fn set_no_popup(off: bool, cx: &mut App) {
+    let s = cx.global_mut::<Settings>();
+    s.no_popup = off;
+    s.save();
 }
 
 pub fn set_quiet(quiet: bool, cx: &mut App) {
@@ -98,13 +106,22 @@ fn hwnd(window: &Window) -> Option<windows_sys::Win32::Foundation::HWND> {
     }
 }
 
-/// The system's message sound and a flashing taskbar button.
+/// The system's message sound.
+#[cfg(windows)]
+pub fn sound(quiet: bool) {
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+    if !quiet {
+        let name = windows_sys::core::w!("Notification.IM");
+        // SAFETY: the sound name is a static string.
+        unsafe { PlaySoundW(name, std::ptr::null_mut(), SND_ALIAS | SND_ASYNC | SND_NODEFAULT) };
+    }
+}
+
+/// The sound and a flashing taskbar button.
 #[cfg(windows)]
 pub fn alert(quiet: bool, window: &Window) {
-    use windows_sys::Win32::{
-        Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT},
-        UI::WindowsAndMessaging::{FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx},
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx};
+    sound(quiet);
     let Some(hwnd) = hwnd(window) else { return };
     let flash = FLASHWINFO {
         cbSize: size_of::<FLASHWINFO>() as u32,
@@ -113,18 +130,8 @@ pub fn alert(quiet: bool, window: &Window) {
         uCount: 3,
         dwTimeout: 0,
     };
-    // SAFETY: the window is alive, the structure is complete and the sound name is a static string.
-    unsafe {
-        FlashWindowEx(&flash);
-        if quiet {
-            return;
-        }
-        PlaySoundW(
-            windows_sys::core::w!("Notification.IM"),
-            std::ptr::null_mut(),
-            SND_ALIAS | SND_ASYNC | SND_NODEFAULT,
-        );
-    }
+    // SAFETY: the window is alive and the structure is complete.
+    unsafe { FlashWindowEx(&flash) };
 }
 
 /// The system draws the title bar, so it has to be told when the theme is not the system's own.
