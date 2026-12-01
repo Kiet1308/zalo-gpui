@@ -11,6 +11,7 @@ mod group;
 mod images;
 #[cfg(windows)]
 mod logo;
+mod media;
 mod model;
 mod picker;
 mod settings;
@@ -74,7 +75,11 @@ fn main() {
     app.run(move |cx: &mut App| {
         cx.set_app_identity("dev.zalo-gpui", "Zalo GPUI");
         gpui_base::init(cx);
-        cx.set_global(Settings::load());
+        let settings = Settings::load();
+        if settings.scale != 0 {
+            theme::set_scale(settings.scale);
+        }
+        cx.set_global(settings);
         // A chat is typed and clicked at the same time; the pointer stays visible.
         cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
         cx.background_spawn(async { chat::clean_temp() }).detach();

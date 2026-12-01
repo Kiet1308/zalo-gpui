@@ -7,7 +7,7 @@ use crate::{
     model::{ChatEvent, Model},
     sidebar::avatar,
     text,
-    theme::{Colors, colors, icon},
+    theme::{Colors, colors, icon, pt},
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter, FollowMode, FontWeight, HighlightStyle,
@@ -99,8 +99,14 @@ impl Item {
         self.album.last().map_or(self.m.ts, |m| m.ts)
     }
 
-    /// Whether `m` belongs in this item's photo grid.
+    /// Whether `m` is shown as a part of this item: a photo in its grid, or one more recalled message.
     fn takes(&self, m: &Message) -> bool {
+        if matches!((&self.m.body, &m.body), (Body::Recalled, Body::Recalled)) {
+            return self.m.from == m.from
+                && self.day == text::day_number(m.ts)
+                && self.reacts.is_none()
+                && m.reacts.is_empty();
+        }
         let plain =
             |m: &Message| matches!(&m.body, Body::Photo { caption, .. } if caption.is_empty()) && m.quote.is_none();
         plain(&self.m)
@@ -431,7 +437,11 @@ impl Timeline {
                     }
                 }
             }
-            ChatEvent::Typing(_) | ChatEvent::Members { .. } | ChatEvent::Stickers(_) | ChatEvent::Found { .. } => {
+            ChatEvent::Typing(_)
+            | ChatEvent::Members { .. }
+            | ChatEvent::Stickers(_)
+            | ChatEvent::Found { .. }
+            | ChatEvent::Media { .. } => {
                 return;
             }
         }
@@ -542,6 +552,8 @@ impl Timeline {
         let state = it.all().map(|m| m.status).min_by_key(rank).unwrap_or(m.status);
         let failed = it.all().find(|m| m.status == Status::Failed).map(|m| (m.id, m.cli_id));
         let muted = if mine { c.mine_muted } else { c.muted };
+        // What is readable on our own bubbles.
+        let tone = if mine { Colors { muted: c.mine_muted, accent: c.mine_accent, ..c } } else { c };
         let quoted = m.quote.as_ref().map_or(0, |q| q.msg_id);
         let pointed = self.focus.as_ref().is_some_and(|f| it.all().any(|m| m.id == f.0));
 
@@ -559,7 +571,7 @@ impl Timeline {
                 Status::Sending => icon("clock", 12., muted),
                 Status::Sent => icon("check", 12., muted),
                 Status::Delivered => icon("checks", 13., muted),
-                Status::Seen => icon("checks", 13., c.accent),
+                Status::Seen => icon("checks", 13., if bare { c.accent } else { tone.accent }),
                 Status::Failed => icon("alert", 15., c.danger),
             };
             match failed {
@@ -575,14 +587,14 @@ impl Timeline {
             }
         });
         let sender = (group && !mine && first && !it.name.is_empty()).then(|| {
-            div().text_size(px(12.)).text_color(c.accent).font_weight(FontWeight::MEDIUM).child(it.name.clone())
+            div().text_size(pt(12.)).text_color(c.accent).font_weight(FontWeight::MEDIUM).child(it.name.clone())
         });
         let quote = it.quote.clone().map(|(name, text)| {
             div()
                 .pl_2()
                 .border_l_2()
-                .border_color(c.accent)
-                .text_size(px(12.))
+                .border_color(tone.accent)
+                .text_size(pt(12.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(name))
                 .child(div().truncate().text_color(muted).child(text))
                 .id(("quote", ix))
@@ -599,7 +611,7 @@ impl Timeline {
                 .justify_end()
                 .items_center()
                 .gap_1()
-                .text_size(px(10.5))
+                .text_size(pt(10.5))
                 .text_color(if bare { c.muted } else { muted })
                 .child(it.clock.clone())
                 .children(status)
@@ -618,7 +630,7 @@ impl Timeline {
                 .bg(c.panel)
                 .border_1()
                 .border_color(c.border)
-                .text_size(px(12.))
+                .text_size(pt(12.))
                 .child(text)
         });
         let header = new_day.then(|| {
@@ -628,7 +640,7 @@ impl Timeline {
                     .py(px(2.))
                     .rounded_full()
                     .bg(c.border)
-                    .text_size(px(11.))
+                    .text_size(pt(11.))
                     .text_color(c.muted)
                     .child(text::day_label(m.ts)),
             )
@@ -651,9 +663,14 @@ impl Timeline {
             .children(sender)
             .children(quote)
             .map(|d| {
-                if matches!(self.items[ix].m.body, Body::Text { .. }) {
+                if matches!(self.items[ix].m.body, Body::Voice { .. } | Body::Call { .. } | Body::Recalled) {
+                    // Low enough for the time to fit beside it.
+                    let line = div().flex().flex_wrap().items_end().justify_end().gap_x_3();
+                    let body = div().flex_grow(1.).min_w_0().child(self.body(ix, &tone, window, cx));
+                    d.child(line.child(body).children(footer))
+                } else if matches!(self.items[ix].m.body, Body::Text { .. }) {
                     // Short text keeps its time on the same line; long text wraps it below.
-                    let text = rich_text(ix, &self.items[ix], &c).flex_grow(1.).min_w_0().max_w_full();
+                    let text = rich_text(ix, &self.items[ix], &tone).flex_grow(1.).min_w_0().max_w_full();
                     match footer {
                         Some(f) => {
                             let line = div().flex().flex_wrap().items_end().justify_end().gap_x_3();
@@ -662,7 +679,7 @@ impl Timeline {
                         None => d.child(text),
                     }
                 } else {
-                    d.child(self.body(ix, &c, window, cx)).children(footer)
+                    d.child(self.body(ix, &tone, window, cx)).children(footer)
                 }
             })
             .on_mouse_down(
@@ -681,12 +698,14 @@ impl Timeline {
                         .size(px(28.))
                         .rounded_full()
                         .bg(c.panel)
+                        .border_1()
+                        .border_color(c.border)
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(c.hover))
-                        .child(icon(name, 15., c.muted))
+                        .child(icon(name, 15., c.text.opacity(0.75)))
                 };
                 div()
                     .flex()
@@ -709,7 +728,7 @@ impl Timeline {
                 .flex()
                 .items_center()
                 .gap_3()
-                .text_size(px(11.5))
+                .text_size(pt(11.5))
                 .text_color(c.danger)
                 .child(line())
                 .child("Tin chưa đọc")
@@ -782,7 +801,7 @@ impl Timeline {
                 let disc =
                     div().size(px(48.)).rounded_full().bg(c.shade).flex().items_center().justify_center().map(|d| {
                         match percent {
-                            Some(p) => d.text_size(px(13.)).text_color(gpui::white()).child(p),
+                            Some(p) => d.text_size(pt(13.)).text_color(gpui::white()).child(p),
                             None => d.child(icon("play", 22., gpui::white())),
                         }
                     });
@@ -839,7 +858,7 @@ impl Timeline {
             Body::Link { url, desc, thumb, .. } => {
                 let pic = images::get(thumb, 320., window, cx);
                 let href = url.clone();
-                let title = div().text_size(px(14.)).font_weight(FontWeight::MEDIUM).text_color(c.accent);
+                let title = div().text_size(pt(14.)).font_weight(FontWeight::MEDIUM).text_color(c.accent);
                 div()
                     .id(("link", ix))
                     .w(px(320.))
@@ -854,7 +873,7 @@ impl Timeline {
                     .child(title.child(it.text.clone()))
                     .when(!desc.is_empty(), |d| {
                         let desc = SharedString::from(desc);
-                        d.child(div().text_size(px(12.)).text_color(c.muted).line_clamp(3).child(desc))
+                        d.child(div().text_size(pt(12.)).text_color(c.muted).line_clamp(3).child(desc))
                     })
                     .into_any_element()
             }
@@ -864,8 +883,22 @@ impl Timeline {
                     .on_click(move |_, _, cx| cx.open_url(&url))
                     .into_any_element()
             }
+            Body::Recalled if !it.album.is_empty() => {
+                let text = format!("{} tin nhắn đã được thu hồi", it.album.len() + 1);
+                div().text_size(pt(13.)).text_color(c.muted).italic().child(text).into_any_element()
+            }
+            Body::Call { missed, .. } => {
+                let color = if *missed { c.danger } else { c.accent };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon("phone", 17., color))
+                    .child(div().text_size(pt(14.)).when(*missed, |d| d.text_color(color)).child(it.text.clone()))
+                    .into_any_element()
+            }
             Body::Recalled | Body::Other { .. } => {
-                div().text_size(px(13.)).text_color(c.muted).italic().child(it.text.clone()).into_any_element()
+                div().text_size(pt(13.)).text_color(c.muted).italic().child(it.text.clone()).into_any_element()
             }
         }
     }
@@ -907,7 +940,7 @@ impl Timeline {
                     .w_full()
                     .h(px(4.))
                     .rounded_full()
-                    .bg(c.accent.opacity(0.22))
+                    .bg(c.text.opacity(0.18))
                     .child(div().h_full().rounded_full().bg(c.accent).w(relative(part))),
             );
         div()
@@ -932,7 +965,7 @@ impl Timeline {
                     .child(icon(name, 18., c.on_accent)),
             )
             .child(
-                div().flex().flex_col().child(track).child(div().text_size(px(11.5)).text_color(c.muted).child(time)),
+                div().flex().flex_col().child(track).child(div().text_size(pt(11.5)).text_color(c.muted).child(time)),
             )
             .when_some(now, |d, n| {
                 d.child(
@@ -942,7 +975,7 @@ impl Timeline {
                         .py(px(2.))
                         .rounded_full()
                         .bg(c.accent.opacity(0.16))
-                        .text_size(px(11.5))
+                        .text_size(pt(11.5))
                         .cursor_pointer()
                         .on_click(move |_, _, cx| rate.update(cx, |a, cx| a.next_rate(cx)))
                         .child(format!("{}x", n.rate)),
@@ -1027,7 +1060,7 @@ fn picture(
                     .items_center()
                     .justify_center()
                     .text_center()
-                    .text_size(px(12.))
+                    .text_size(pt(12.))
                     .text_color(c.muted)
                     .child("Chưa tải được ảnh"),
             ),
@@ -1045,7 +1078,7 @@ fn fit(w: u32, h: u32, max: f32) -> (f32, f32) {
     ((w * k).max(80.), (h * k).max(60.))
 }
 
-fn open_link(url: &str, cx: &mut App) {
+pub fn open_link(url: &str, cx: &mut App) {
     let url = text::href(url);
     // Anything but the web could start a local program.
     if url.starts_with("https://") || url.starts_with("http://") {
@@ -1054,7 +1087,7 @@ fn open_link(url: &str, cx: &mut App) {
 }
 
 fn rich_text(ix: usize, it: &Item, c: &Colors) -> gpui::Div {
-    let base = div().text_size(px(14.)).line_height(relative(1.4));
+    let base = div().text_size(pt(14.)).line_height(relative(1.4));
     if it.links.is_empty() {
         return base.child(SelectableText::new(("sel", ix), it.text.clone()));
     }
@@ -1104,8 +1137,8 @@ fn card(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(div().truncate().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child(title))
-                .child(div().truncate().text_size(px(12.)).text_color(c.muted).child(sub)),
+                .child(div().truncate().text_size(pt(13.5)).font_weight(FontWeight::MEDIUM).child(title))
+                .child(div().truncate().text_size(pt(12.)).text_color(c.muted).child(sub)),
         )
 }
 
@@ -1127,7 +1160,7 @@ impl Render for Timeline {
         let below = self.below;
         let waiting = self.loading && top < 4 && self.asked.elapsed() > Duration::from_millis(200);
         let pill =
-            || div().px_3().py(px(3.)).rounded_full().bg(c.panel).shadow_sm().text_size(px(11.)).text_color(c.muted);
+            || div().px_3().py(px(3.)).rounded_full().bg(c.panel).shadow_sm().text_size(pt(11.)).text_color(c.muted);
         let away = self.detached || (!self.list.is_following_tail() && self.items.len() > 10);
         div()
             .size_full()
@@ -1143,7 +1176,7 @@ impl Render for Timeline {
                         .items_center()
                         .justify_center()
                         .gap_3()
-                        .text_size(px(13.))
+                        .text_size(pt(13.))
                         .text_color(c.muted)
                         .child(icon("chat", 40., c.muted.opacity(0.5)))
                         .child("Chưa có tin nhắn nào trên máy này")
@@ -1202,7 +1235,7 @@ impl Render for Timeline {
                                     .px(px(6.))
                                     .rounded_full()
                                     .bg(c.danger)
-                                    .text_size(px(11.))
+                                    .text_size(pt(11.))
                                     .text_color(gpui::white())
                                     .child(if below > 99 { "99+".to_owned() } else { below.to_string() }),
                             )
@@ -1249,6 +1282,20 @@ mod tests {
         assert_eq!(sizes, [2, 1, 1, 1, 1]);
         let many = build((0..12).map(|i| photo(i + 1, 1, i as i64 * 1_000)).collect());
         assert_eq!(many.iter().map(|i| i.all().count()).collect::<Vec<_>>(), [9, 3]);
+    }
+
+    #[test]
+    fn recalled_messages_in_a_row_are_one_line() {
+        let gone = |id: u64, from: u64, ts: i64| Message { body: Body::Recalled, ..photo(id, from, ts) };
+        let day = 86_400_000;
+        let items = build(vec![
+            gone(1, 1, 0),
+            gone(2, 1, 900_000),
+            gone(3, 2, 910_000),
+            gone(4, 2, 2 * day),
+            photo(5, 2, 2 * day + 1),
+        ]);
+        assert_eq!(items.iter().map(|i| i.all().count()).collect::<Vec<_>>(), [2, 1, 1, 1]);
     }
 
     #[test]

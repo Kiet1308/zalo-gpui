@@ -7,7 +7,7 @@ use crate::{
     picker::{Done, Picker, Purpose},
     settings,
     sidebar::Sidebar,
-    theme::{Colors, appear, colors, icon},
+    theme::{Colors, appear, colors, icon, pt},
 };
 use gpui::{
     AnyElement, AnyView, ClipboardItem, Context, Entity, Focusable, FontWeight, ObjectFit, Point, SharedString,
@@ -193,7 +193,7 @@ impl Shell {
                             .justify_center()
                             .child(icon("chat", 32., c.on_accent)),
                     )
-                    .child(div().text_size(px(22.)).font_weight(FontWeight::BOLD).child("Đăng nhập Zalo"))
+                    .child(div().text_size(pt(22.)).font_weight(FontWeight::BOLD).child("Đăng nhập Zalo"))
                     .when_some(picture, |d, p| {
                         d.child(
                             div()
@@ -203,9 +203,9 @@ impl Shell {
                                 .child(img(p).size(px(240.)).object_fit(ObjectFit::Contain)),
                         )
                     })
-                    .child(div().text_size(px(14.)).text_center().child(line))
+                    .child(div().text_size(pt(14.)).text_center().child(line))
                     .when_some(error, |d, e| {
-                        d.child(div().text_size(px(13.)).text_color(c.danger).text_center().child(e))
+                        d.child(div().text_size(pt(13.)).text_color(c.danger).text_center().child(e))
                     })
                     .child(
                         div()
@@ -222,7 +222,7 @@ impl Shell {
                             .child(if waiting { "Tạo mã mới" } else { "Lấy mã QR" }),
                     )
                     .child(
-                        div().text_size(px(11.5)).text_color(c.muted).text_center().child(
+                        div().text_size(pt(11.5)).text_color(c.muted).text_center().child(
                             "Ứng dụng không chính thức. Đăng nhập ở đây sẽ ngắt phiên Zalo Web đang mở, và Zalo có thể khoá tài khoản dùng ứng dụng bên thứ ba.",
                         ),
                     ),
@@ -265,7 +265,7 @@ impl Shell {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .text_size(px(12.))
+                    .text_size(pt(12.))
                     .text_color(c.rail_text)
                     .window_control_area(WindowControlArea::Drag)
                     .child(icon("chat", 15., c.rail_text))
@@ -325,8 +325,8 @@ impl Shell {
                                     c.accent,
                                 )),
                         )
-                        .child(div().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                        .child(div().text_size(px(13.)).text_color(c.muted).text_center().child(text))
+                        .child(div().text_size(pt(17.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_size(pt(13.)).text_color(c.muted).text_center().child(text))
                         .when_some(part, |d, p| {
                             let bar = div().w_full().h(px(5.)).rounded_full().bg(c.border).overflow_hidden();
                             d.child(bar.child(div().h_full().w(relative(p)).rounded_full().bg(c.accent)))
@@ -371,7 +371,7 @@ impl Shell {
                 .justify_center()
                 .gap_3()
                 .bg(c.accent.opacity(0.14))
-                .text_size(px(12.))
+                .text_size(pt(12.))
                 .child(text)
                 .when_some(action, |d, label| {
                     d.child(
@@ -397,12 +397,12 @@ fn warm_up(c: &Colors) -> AnyElement {
     div()
         .absolute()
         .opacity(0.004)
-        .child(div().text_size(px(14.)).child(line))
-        .child(div().text_size(px(12.)).child(line))
-        .child(div().text_size(px(10.5)).child("0123456789:"))
-        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child("Chào"))
-        .child(div().text_size(px(13.5)).font_weight(FontWeight::MEDIUM).child("Chào"))
-        .child(div().text_size(px(13.)).italic().child("Chào"))
+        .child(div().text_size(pt(14.)).child(line))
+        .child(div().text_size(pt(12.)).child(line))
+        .child(div().text_size(pt(10.5)).child("0123456789:"))
+        .child(div().text_size(pt(15.)).font_weight(FontWeight::SEMIBOLD).child("Chào"))
+        .child(div().text_size(pt(13.5)).font_weight(FontWeight::MEDIUM).child("Chào"))
+        .child(div().text_size(pt(13.)).italic().child("Chào"))
         .children(icons.into_iter().chain(marks).map(|(name, size)| icon(name, size, c.muted)))
         .into_any_element()
 }
@@ -436,7 +436,7 @@ impl Render for Shell {
             .flex_col()
             .bg(c.bg)
             .text_color(c.text)
-            .text_size(px(14.))
+            .text_size(pt(14.))
             // Ctrl+C reaches this when no input has anything selected.
             .on_action(|_: &Copy, window, cx| {
                 let text = TextSelection::selected_text(window, cx).trim().to_owned();
@@ -449,6 +449,7 @@ impl Render for Shell {
         let base = if signed_in {
             // The sidebar and the timeline are cached, so typing repaints neither. The chat around the timeline
             // must not be: a cached view that redraws forces every cached view inside it to redraw as well.
+            let list = (window.viewport_size().width * 0.36).clamp(px(264.), px(364.));
             let side = self.sidebar.clone().cached(StyleRefinement::default().size_full());
             let body = match &self.chat {
                 Some(chat) => chat.clone().into_any_element(),
@@ -460,7 +461,7 @@ impl Render for Shell {
                     .min_h_0()
                     .w(relative(1.))
                     .flex()
-                    .child(div().w(px(364.)).h_full().flex_none().child(side))
+                    .child(div().w(list).h_full().flex_none().child(side))
                     .child(div().flex_1().min_w_0().h_full().child(body)),
             )
         } else {
@@ -482,7 +483,7 @@ impl Render for Shell {
                         .rounded_lg()
                         .bg(c.text)
                         .text_color(c.panel)
-                        .text_size(px(13.))
+                        .text_size(pt(13.))
                         .shadow_lg()
                         .child(text),
                 )),

@@ -3,12 +3,13 @@ use crate::{
     clipboard::Picture,
     group::GroupPanel,
     images,
+    media::{MediaPanel, Show},
     model::{Changed, ChatEvent, Draft, Kept, Model},
     picker::{Done, Picker, Purpose},
     settings::{self, Settings},
     sidebar::avatar,
     text,
-    theme::{appear, colors, icon},
+    theme::{appear, colors, icon, pt},
     timeline::{Ask, Timeline},
 };
 use gpui::{
@@ -48,6 +49,12 @@ struct Viewer {
     zoom: bool,
     /// Keeps the keyboard away from the composer underneath.
     focus: FocusHandle,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Members,
+    Media,
 }
 
 /// A voice message being made.
@@ -165,7 +172,8 @@ pub struct Chat {
     reacts: Option<(Point<Pixels>, u64)>,
     recording: Option<Recording>,
     members: Vec<Contact>,
-    show_members: bool,
+    side: Option<Side>,
+    media: Option<(Entity<MediaPanel>, Subscription)>,
     /// On screen, and the one the shared field writes for.
     live: bool,
     shown_head: Head,
@@ -183,10 +191,7 @@ impl Chat {
     /// The field messages are written in. One for all conversations: moving the focus to another one would make
     /// gpui paint the whole window again.
     pub fn field(window: &mut Window, cx: &mut Context<TextareaState>) -> TextareaState {
-        TextareaState::new(window, cx)
-            .auto_grow(1, 7)
-            .submit_on_enter(true)
-            .placeholder("Nhập tin nhắn, Shift+Enter để xuống dòng")
+        TextareaState::new(window, cx).auto_grow(1, 7).submit_on_enter(true).placeholder("Nhập tin nhắn")
     }
 
     pub fn new(
@@ -210,9 +215,7 @@ impl Chat {
                             photos.push((url.clone(), 0, 0));
                             photos.len() - 1
                         });
-                        let focus = cx.focus_handle();
-                        focus.focus(window, cx);
-                        this.viewer = Some(Viewer { photos, at, zoom: false, focus });
+                        this.view(photos, at, window, cx);
                     }
                     Ask::Sync => this.model.update(cx, |m, cx| m.start_sync(cx)),
                     Ask::Reply { id, cli } => {
@@ -284,7 +287,8 @@ impl Chat {
             reacts: None,
             recording: None,
             members: vec![],
-            show_members: false,
+            side: None,
+            media: None,
             live: false,
             shown_head: Default::default(),
             typing: None,
@@ -362,6 +366,11 @@ impl Chat {
                 self.members = list;
             }
             ChatEvent::Stickers(list) => self.stickers = list,
+            ChatEvent::Media { what, msgs, end } => {
+                if let Some((panel, _)) = &self.media {
+                    panel.update(cx, |p, cx| p.add(what, msgs, end, cx));
+                }
+            }
             ChatEvent::Found { query, ids } => {
                 if let Some(f) = self.finder.as_mut().filter(|f| *f.query.read(cx).value().trim() == *query) {
                     (f.ids, f.at) = (ids, 0);
@@ -395,9 +404,29 @@ impl Chat {
             || !std::mem::take(&mut self.suggest).is_empty()
             || self.panel.take().is_some()
             || self.reply.take().is_some()
-            || std::mem::take(&mut self.show_members);
+            || self.side.take().is_some();
         cx.notify();
         closed
+    }
+
+    fn toggle_side(&mut self, side: Side, window: &mut Window, cx: &mut Context<Self>) {
+        self.side = (self.side != Some(side)).then_some(side);
+        if self.side == Some(Side::Media) && self.media.is_none() {
+            let (model, t) = (self.model.clone(), self.thread);
+            let panel = cx.new(|cx| MediaPanel::new(model, t, cx));
+            let sub = cx.subscribe_in(&panel, window, |this, _, Show(photos, at), window, cx| {
+                this.view(photos.clone(), *at, window, cx);
+            });
+            self.media = Some((panel, sub));
+        }
+        cx.notify();
+    }
+
+    fn view(&mut self, photos: Vec<(String, u32, u32)>, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.viewer = Some(Viewer { photos, at, zoom: false, focus });
+        cx.notify();
     }
 
     // ---- search in this conversation ----
@@ -472,8 +501,8 @@ impl Chat {
             .border_b_1()
             .border_color(c.border)
             .child(icon("search", 15., c.muted))
-            .child(div().flex_1().min_w_0().text_size(px(13.)).child(Input::new(&f.query)))
-            .child(div().flex_none().text_size(px(12.)).text_color(c.muted).child(count))
+            .child(div().flex_1().min_w_0().text_size(pt(13.)).child(Input::new(&f.query)))
+            .child(div().flex_none().text_size(pt(12.)).text_color(c.muted).child(count))
             .child(self.button("find-older", "up", false, cx, |this, _, _, cx| this.next_found(1, cx)))
             .child(self.button("find-newer", "below", false, cx, |this, _, _, cx| this.next_found(-1, cx)))
             .child(self.button("find-close", "close", false, cx, |this, _, window, cx| {
@@ -608,7 +637,7 @@ impl Chat {
             .flex()
             .items_center()
             .gap_3()
-            .text_size(px(13.5))
+            .text_size(pt(13.5))
             .child(div().size(px(10.)).rounded_full().bg(c.danger))
             .child(div().flex_1().child(text))
             .child(self.button("record-cancel", "close", false, cx, |this, _, window, cx| {
@@ -642,7 +671,7 @@ impl Chat {
                 .items_center()
                 .gap_3()
                 .child(div().flex_1().min_w_0().truncate().child(name(*uid)))
-                .child(div().text_size(px(16.)).child(reaction_emoji(code)))
+                .child(div().text_size(pt(16.)).child(reaction_emoji(code)))
         });
         let panel = div()
             .id("reacts-panel")
@@ -656,7 +685,7 @@ impl Chat {
             .border_1()
             .border_color(c.border)
             .shadow_lg()
-            .text_size(px(13.))
+            .text_size(pt(13.))
             .text_color(c.text)
             .children(rows)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -1012,9 +1041,9 @@ impl Chat {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().truncate().text_size(pt(15.)).font_weight(FontWeight::SEMIBOLD).child(title))
                     .when(!sub.is_empty(), |d| {
-                        d.child(div().truncate().text_size(px(12.)).text_color(c.muted).child(sub))
+                        d.child(div().truncate().text_size(pt(12.)).text_color(c.muted).child(sub))
                     }),
             )
             .child(self.button("find", "search", self.finder.is_some(), cx, |this, _, window, cx| {
@@ -1023,10 +1052,13 @@ impl Chat {
                 }
                 cx.notify();
             }))
+            .child(self.button("media", "gallery", self.side == Some(Side::Media), cx, |this, _, window, cx| {
+                this.toggle_side(Side::Media, window, cx);
+            }))
             .when(group, |d| {
-                d.child(self.button("members", "people", self.show_members, cx, |this, _, _, cx| {
-                    this.show_members = !this.show_members;
-                    cx.notify();
+                let on = self.side == Some(Side::Members);
+                d.child(self.button("members", "people", on, cx, |this, _, window, cx| {
+                    this.toggle_side(Side::Members, window, cx);
                 }))
             })
             .into_any_element()
@@ -1054,7 +1086,7 @@ impl Chat {
                     .id(("react", i))
                     .p_1()
                     .rounded_md()
-                    .text_size(px(20.))
+                    .text_size(pt(20.))
                     .cursor_pointer()
                     .hover(|s| s.bg(c.hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -1151,7 +1183,7 @@ impl Chat {
             .flex()
             .items_center()
             .gap_2()
-            .text_size(px(13.))
+            .text_size(pt(13.))
             .cursor_pointer()
             .hover(|s| s.bg(c.hover))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1199,7 +1231,7 @@ impl Chat {
                         .pl_2()
                         .border_l_2()
                         .border_color(c.accent)
-                        .text_size(px(12.))
+                        .text_size(pt(12.))
                         .child(
                             div()
                                 .flex_1()
@@ -1245,7 +1277,7 @@ impl Chat {
                             .py(px(7.))
                             .rounded(px(17.))
                             .bg(c.bg)
-                            .text_size(px(14.))
+                            .text_size(pt(14.))
                             .capture_action(cx.listener(Self::paste))
                             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
                             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
@@ -1297,7 +1329,7 @@ impl Chat {
                 }))
                 .child(icon("close", 12., gpui::white()));
             let card =
-                || div().h(px(72.)).px_3().rounded_lg().bg(c.bg).flex().items_center().gap_3().text_size(px(12.5));
+                || div().h(px(72.)).px_3().rounded_lg().bg(c.bg).flex().items_center().gap_3().text_size(pt(12.5));
             let el = match f {
                 Attach::Busy(_) => card().child("Đang xử lý ảnh…").child(remove).into_any_element(),
                 Attach::File(p, size) => match images::get_file(p, 72., window, cx) {
@@ -1342,7 +1374,7 @@ impl Chat {
                                         .child(Input::new(name)),
                                 )
                                 .child(
-                                    div().flex().gap_2().text_size(px(11.5)).text_color(c.muted).child(about).child(
+                                    div().flex().gap_2().text_size(pt(11.5)).text_color(c.muted).child(about).child(
                                         div()
                                             .id(("as-text", i))
                                             // The composer is not made for more, and Zalo would refuse it.
@@ -1380,7 +1412,7 @@ impl Chat {
             .flex()
             .items_center()
             .gap_3()
-            .text_size(px(11.5))
+            .text_size(pt(11.5))
             .text_color(c.muted)
             .child(div().when(over, |d| d.text_color(c.danger)).child(format!("{length}/{LONG}")))
             .child(div().flex_1().child(hint))
@@ -1409,7 +1441,7 @@ impl Chat {
                 .px_2()
                 .py_1()
                 .rounded_md()
-                .text_size(px(13.))
+                .text_size(pt(13.))
                 .cursor_pointer()
                 .when(i == self.pick, |d| d.bg(c.selected))
                 .hover(|s| s.bg(c.hover))
@@ -1430,7 +1462,7 @@ impl Chat {
                 .items_center()
                 .justify_center()
                 .rounded_md()
-                .text_size(px(21.))
+                .text_size(pt(21.))
                 .cursor_pointer()
                 .hover(|s| s.bg(c.hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1499,7 +1531,7 @@ impl Chat {
                     .items_center()
                     .rounded_md()
                     .bg(c.bg)
-                    .text_size(px(13.))
+                    .text_size(pt(13.))
                     .child(div().flex_1().min_w_0().child(Input::new(&self.sticker_query))),
             )
             .child(div().id("stk-grid").h(px(180.)).overflow_y_scroll().flex().flex_wrap().children(cells))
@@ -1642,6 +1674,12 @@ impl Render for Chat {
         let viewer = self.viewer.as_ref().map(|v| self.viewer(v, window, cx));
         let menu = self.menu(cx);
         let reacts = self.reacts_panel(cx);
+        let whole = StyleRefinement::default().size_full();
+        let side = match self.side {
+            Some(Side::Members) => self.group.clone().map(|g| g.cached(whole).into_any_element()),
+            Some(Side::Media) => self.media.as_ref().map(|m| m.0.clone().cached(whole).into_any_element()),
+            None => None,
+        };
         let finder = self.finder.as_ref().map(|f| self.find_bar(f, cx));
         let forward = self.forward.as_ref().map(|f| {
             let view = window.viewport_size();
@@ -1689,15 +1727,14 @@ impl Render for Chat {
                             .gap_2()
                             .items_center()
                             .justify_center()
-                            .text_size(px(16.))
+                            .text_size(pt(16.))
                             .text_color(c.accent)
                             .child(icon("clip", 34., c.accent))
                             .child("Thả tệp vào đây để gửi"),
                     ),
             )
-            .children(self.group.clone().filter(|_| self.show_members).map(|g| {
-                let panel = div().w(px(260.)).flex_none().h_full();
-                let panel = panel.child(g.cached(StyleRefinement::default().size_full()));
+            .children(side.map(|view| {
+                let panel = div().w(px(264.)).flex_none().h_full().child(view);
                 // In a narrow window it lies over the chat instead of squeezing it.
                 let narrow = window.viewport_size().width < px(900.);
                 panel.when(narrow, |d| d.absolute().right_0().top_0().occlude().shadow_lg())

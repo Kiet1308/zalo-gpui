@@ -4,7 +4,7 @@ use crate::{
     model::Model,
     sidebar::avatar,
     text,
-    theme::{appear, colors, icon},
+    theme::{appear, colors, icon, pt},
 };
 use gpui::{
     App, Context, Entity, EventEmitter, FontWeight, ScrollStrategy, Subscription, UniformListScrollHandle, Window, div,
@@ -167,10 +167,10 @@ impl Render for Picker {
             .flex()
             .flex_col()
             .gap_3()
-            .text_size(px(13.5))
+            .text_size(pt(13.5))
             .text_color(c.text)
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child(self.purpose.title))
+            .child(div().text_size(pt(16.)).font_weight(FontWeight::SEMIBOLD).child(self.purpose.title))
             .when(!self.purpose.about.is_empty(), |d| {
                 d.child(div().truncate().text_color(c.muted).child(self.purpose.about.clone()))
             })
@@ -202,7 +202,7 @@ impl Render for Picker {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(c.muted).child(chosen))
+                    .child(div().flex_1().min_w_0().truncate().text_size(pt(12.)).text_color(c.muted).child(chosen))
                     .child(
                         button("forward-no")
                             .bg(c.bg)

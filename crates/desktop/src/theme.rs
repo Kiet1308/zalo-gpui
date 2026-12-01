@@ -1,8 +1,12 @@
 use gpui::{
-    Animation, AnimationElement, AnimationExt, App, ElementId, Global, Hsla, SharedString, Svg, WindowAppearance,
-    ease_out_quint, prelude::*, px, rgb, svg,
+    Animation, AnimationElement, AnimationExt, App, ElementId, Global, Hsla, Pixels, SharedString, Svg,
+    WindowAppearance, ease_out_quint, prelude::*, px, rgb, svg,
 };
-use std::{borrow::Cow, time::Duration};
+use std::{
+    borrow::Cow,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
 
 #[derive(Clone, Copy)]
 pub struct Colors {
@@ -22,6 +26,8 @@ pub struct Colors {
     pub mine: Hsla,
     /// Small print on our own bubbles.
     pub mine_muted: Hsla,
+    /// Links and marks on our own bubbles.
+    pub mine_accent: Hsla,
     pub theirs: Hsla,
     pub danger: Hsla,
     pub shade: Hsla,
@@ -52,6 +58,7 @@ impl Colors {
                 on_accent: c(0x0b1420),
                 mine: c(0x1f4468),
                 mine_muted: c(0xb4c6da),
+                mine_accent: c(0x8fc4ff),
                 theirs: c(0x262c35),
                 danger: c(0xef6a6a),
                 shade,
@@ -71,6 +78,7 @@ impl Colors {
                 on_accent: c(0xffffff),
                 mine: c(0xd9eaff),
                 mine_muted: c(0x51607a),
+                mine_accent: c(0x1b62bd),
                 theirs: c(0xffffff),
                 danger: c(0xd14343),
                 shade,
@@ -149,6 +157,9 @@ icons! {
     "pause" => r#"<path d="M9 6v12M15 6v12" stroke-width="2.600"/>"#,
     "person-add" => r#"<circle cx="10" cy="8" r="3.200"/><path d="M3.500 19c.6-3.400 3.200-5 6.500-5s5.900 1.600 6.500 5"/><path d="M18.500 7v6M15.500 10h6"/>"#,
     "group-add" => r#"<circle cx="8" cy="9" r="2.700"/><circle cx="15" cy="7.500" r="2.300"/><path d="M2.500 19c.5-3 2.600-4.500 5.500-4.500s5 1.500 5.500 4.500M14 12.800c2 .1 3.400.8 4.300 2"/><path d="M18.500 16v5M16 18.500h5"/>"#,
+    "phone" => r#"<path d="M6 4h3l1.500 4.500L8.500 10a11 11 0 0 0 5.500 5.500l1.500-2L20 15v3c0 1.100-.9 2-2 2C10.800 20 4 13.200 4 6c0-1.100.9-2 2-2z"/>"#,
+    "link" => r#"<path d="M10 14a4 4 0 0 0 6 .400l3-3a4 4 0 0 0-5.700-5.700L12 7"/><path d="M14 10a4 4 0 0 0-6-.400l-3 3a4 4 0 0 0 5.700 5.700L12 17"/>"#,
+    "gallery" => r#"<rect x="4" y="5" width="16" height="14" rx="2"/><circle cx="9" cy="10" r="1.500"/><path d="m5 17 4.500-4 3 2.500L16 11l4 4.500"/>"#,
     "folder" => r#"<path d="M3.500 6h6l2 2.500h9V19h-17z"/>"#,
     "exit" => r#"<path d="M13 4H5v16h8"/><path d="M10 12h10M16.500 8 20.500 12l-4 4"/>"#,
     "place" => r#"<path d="M12 21c4.500-5 6.500-8.300 6.500-11a6.500 6.500 0 0 0-13 0c0 2.700 2 6 6.500 11z"/><circle cx="12" cy="10" r="2.300"/>"#,
@@ -173,6 +184,23 @@ impl gpui::AssetSource for Icons {
 pub fn appear<E: Styled + IntoElement + 'static>(id: impl Into<ElementId>, el: E) -> AnimationElement<E> {
     let motion = Animation::new(Duration::from_millis(130)).with_easing(ease_out_quint());
     el.with_animation(id, motion, |el, t| el.opacity(t))
+}
+
+/// Text size in percent of normal.
+static SCALE: AtomicU32 = AtomicU32::new(100);
+
+pub fn set_scale(percent: u32) {
+    SCALE.store(percent.clamp(80, 150), Ordering::Relaxed);
+}
+
+/// A size for text, following the setting.
+pub fn pt(size: f32) -> Pixels {
+    px(scaled(size))
+}
+
+/// The same for rows that hold text.
+pub fn scaled(size: f32) -> f32 {
+    size * SCALE.load(Ordering::Relaxed) as f32 / 100.
 }
 
 pub fn icon(name: &'static str, size: f32, color: Hsla) -> Svg {

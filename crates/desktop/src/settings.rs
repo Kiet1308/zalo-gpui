@@ -19,6 +19,8 @@ pub struct Settings {
     /// Left, top, width, height.
     pub bounds: Option<[f32; 4]>,
     pub maximized: bool,
+    /// Text size in percent; 0 in files from before it existed.
+    pub scale: u32,
     /// No sound for new messages.
     pub quiet: bool,
     /// Emoji used last, newest first.
@@ -48,6 +50,14 @@ impl Settings {
             ThemeChoice::Dark => WindowAppearance::Dark,
         }
     }
+}
+
+pub fn set_scale(percent: u32, cx: &mut App) {
+    let s = cx.global_mut::<Settings>();
+    s.scale = percent;
+    s.save();
+    theme::set_scale(percent);
+    cx.refresh_windows();
 }
 
 pub fn set_quiet(quiet: bool, cx: &mut App) {

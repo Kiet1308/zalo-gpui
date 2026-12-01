@@ -3,7 +3,7 @@
 use crate::{
     model::{Changed, Model},
     sidebar::{avatar, direct},
-    theme::{appear, colors, icon},
+    theme::{appear, colors, icon, pt},
 };
 use gpui::{Context, Entity, EventEmitter, FontWeight, Subscription, Window, div, prelude::*, px};
 use gpui_base::input::{Input, InputEvent, InputState};
@@ -98,7 +98,7 @@ impl Render for AddFriend {
                                     .min_w_0()
                                     .child(div().truncate().font_weight(FontWeight::MEDIUM).child(who.name.clone()))
                                     .when(friend, |d| {
-                                        d.child(div().text_size(px(12.)).text_color(c.muted).child("Đã là bạn bè"))
+                                        d.child(div().text_size(pt(12.)).text_color(c.muted).child("Đã là bạn bè"))
                                     }),
                             ),
                     )
@@ -143,10 +143,10 @@ impl Render for AddFriend {
             .flex()
             .flex_col()
             .gap_3()
-            .text_size(px(13.5))
+            .text_size(pt(13.5))
             .text_color(c.text)
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(16.)).font_weight(FontWeight::SEMIBOLD).child("Thêm bạn"))
+            .child(div().text_size(pt(16.)).font_weight(FontWeight::SEMIBOLD).child("Thêm bạn"))
             .child(
                 div()
                     .flex()

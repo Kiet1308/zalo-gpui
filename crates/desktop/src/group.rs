@@ -4,7 +4,7 @@ use crate::{
     model::Model,
     picker::{Done, Picker, Purpose},
     sidebar::{avatar, direct},
-    theme::{appear, colors, icon},
+    theme::{appear, colors, icon, pt},
 };
 use gpui::{
     AnyElement, Context, Entity, FontWeight, MouseButton, MouseDownEvent, Pixels, Point, Subscription, Window,
@@ -173,7 +173,7 @@ impl GroupPanel {
             .border_1()
             .border_color(c.border)
             .shadow_lg()
-            .text_size(px(13.))
+            .text_size(pt(13.))
             .text_color(c.text)
             .children(rows)
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -224,8 +224,8 @@ impl GroupPanel {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(div().truncate().text_size(px(13.)).child(m.name))
-                        .when(!role.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(c.accent).child(role))),
+                        .child(div().truncate().text_size(pt(13.)).child(m.name))
+                        .when(!role.is_empty(), |d| d.child(div().text_size(pt(11.)).text_color(c.accent).child(role))),
                 )
                 .into_any_element(),
         )
@@ -273,7 +273,7 @@ impl Render for GroupPanel {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(14.))
+                            .text_size(pt(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(format!("Thành viên ({})", self.members.len())),
                     )
@@ -292,7 +292,7 @@ impl Render for GroupPanel {
                     .rounded_md()
                     .border_1()
                     .border_color(c.accent)
-                    .text_size(px(13.))
+                    .text_size(pt(13.))
                     .child(Input::new(input))
             }))
             .child(
@@ -313,7 +313,7 @@ impl Render for GroupPanel {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .text_size(px(12.5))
+                    .text_size(pt(12.5))
                     .child(ask.text.clone())
                     .child(
                         div()
@@ -341,7 +341,7 @@ impl Render for GroupPanel {
                     .border_color(c.border)
                     .flex()
                     .gap_2()
-                    .text_size(px(12.5))
+                    .text_size(pt(12.5))
                     .text_color(c.danger)
                     .child(button("leave").hover(|s| s.bg(c.hover)).child("Rời nhóm").on_click(cx.listener(
                         |this, _, _, cx| {

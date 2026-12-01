@@ -428,6 +428,7 @@ fn name_of(body: &Body, hint: &'static str) -> &'static str {
         Body::Link { .. } => "chat.recommended",
         Body::Location { .. } => "chat.location.new",
         Body::Recalled | Body::Other { .. } => hint,
+        Body::Call { .. } => "chat.recommended",
     }
 }
 

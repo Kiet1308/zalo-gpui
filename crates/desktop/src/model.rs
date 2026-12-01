@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use zalo_core::{
-    Cmd, Contact, Conv, Engine, Event, Kind, Message, Request, Status, Sticker, Thread,
+    Cmd, Contact, Conv, Engine, Event, Kind, Media, Message, Request, Status, Sticker, Thread,
     engine::{Net, SyncState},
 };
 
@@ -72,6 +72,11 @@ pub enum ChatEvent {
     Found {
         query: String,
         ids: Vec<u64>,
+    },
+    Media {
+        what: Media,
+        msgs: Vec<Message>,
+        end: bool,
     },
     Message {
         msg: Message,
@@ -732,6 +737,7 @@ impl Model {
                     self.notify_away("missed", "Zalo GPUI", format!("{n} tin nhắn mới trong lúc mất kết nối"), cx);
                 }
             }
+            Event::Media { thread, what, msgs, end } => self.chat(thread, ChatEvent::Media { what, msgs, end }, cx),
             Event::Found { thread, query, ids } => self.chat(thread, ChatEvent::Found { query, ids }, cx),
             Event::Newer { thread, msgs, end } => self.chat(thread, ChatEvent::Newer { msgs, end }, cx),
             Event::Message { thread, msg, live } => {

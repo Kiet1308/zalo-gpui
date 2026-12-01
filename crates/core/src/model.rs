@@ -94,6 +94,12 @@ pub enum Body {
         label: String,
     },
     Recalled,
+    Call {
+        missed: bool,
+        /// Going on right now.
+        ringing: bool,
+        secs: u32,
+    },
     /// `raw` keeps what arrived, so a later version can show it without asking the phone again.
     Other {
         label: String,
@@ -122,6 +128,10 @@ impl Body {
             Body::Link { title, url, .. } => format!("[Liên kết] {}", if title.is_empty() { url } else { title }),
             Body::Location { .. } => "[Vị trí]".into(),
             Body::Recalled => "Tin nhắn đã được thu hồi".into(),
+            Body::Call { missed: true, .. } => "Cuộc gọi nhỡ".into(),
+            Body::Call { ringing: true, .. } => "Đang gọi, hãy nghe trên điện thoại".into(),
+            Body::Call { secs: 0, .. } => "Cuộc gọi".into(),
+            Body::Call { secs, .. } => format!("Cuộc gọi, {}:{:02}", secs / 60, secs % 60),
             Body::Other { label, .. } => label.clone(),
         }
     }
@@ -129,6 +139,14 @@ impl Body {
 
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(120).collect()
+}
+
+/// What the overview of a conversation lists.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Media {
+    Photos,
+    Files,
+    Links,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -290,18 +308,14 @@ fn quote_attach(a: &Value) -> String {
 
 /// Calls leave a message behind that tells how they went.
 fn call(c: &Value) -> Option<Body> {
-    let secs = int_of(&unwrap_json(&c["params"])["duration"]).max(0);
-    let label = match str_of(&c["action"]).as_str() {
-        "recommened.misscall" => "Cuộc gọi nhỡ".to_owned(),
-        "recommened.calltime" if secs > 0 => format!("Cuộc gọi, {}:{:02}", secs / 60, secs % 60),
-        "recommened.calltime" => "Cuộc gọi".to_owned(),
-        "recommened.calling" | "recommened.receivecall" => "Đang gọi, hãy nghe trên điện thoại".to_owned(),
+    let secs = int_of(&unwrap_json(&c["params"])["duration"]).clamp(0, 86_400) as u32;
+    let (missed, ringing) = match str_of(&c["action"]).as_str() {
+        "recommened.misscall" => (true, false),
+        "recommened.calltime" => (false, false),
+        "recommened.calling" | "recommened.receivecall" => (false, true),
         _ => return None,
     };
-    match Body::unknown(c) {
-        Body::Other { raw, .. } => Some(Body::Other { label, raw }),
-        _ => None,
-    }
+    Some(Body::Call { missed, ringing, secs })
 }
 
 pub fn parse_body(msg_type: &str, c: &Value) -> Body {

@@ -1,7 +1,7 @@
 //! Owns the network, the store and the session on one thread. The UI talks to it over channels.
 
 use crate::{
-    Body, Contact, Conv, Error, GroupChange, Kind, Message, Quote, Request, Result, Status, Sticker, Thread,
+    Body, Contact, Conv, Error, GroupChange, Kind, Media, Message, Quote, Request, Result, Status, Sticker, Thread,
     api::{self, Api},
     crypto, download,
     http::{Client, USER_AGENT, is_zalo_host},
@@ -82,6 +82,8 @@ pub enum Cmd {
         open: bool,
     },
     CancelDownload(String),
+    /// What was sent in a conversation, before a point in time.
+    Media(Thread, Media, Option<(i64, u64)>),
     /// Searches one conversation.
     Find(Thread, String),
     Forward {
@@ -222,6 +224,12 @@ pub enum Event {
         url: String,
         path: PathBuf,
         open: bool,
+    },
+    Media {
+        thread: Thread,
+        what: Media,
+        msgs: Vec<Message>,
+        end: bool,
     },
     /// Messages of one conversation that match, newest first.
     Found {
@@ -1443,6 +1451,12 @@ impl Ctx {
             }
             Cmd::CancelDownload(url) => {
                 self.downloads.borrow_mut().remove(&url);
+                Ok(())
+            }
+            Cmd::Media(thread, what, before) => {
+                let msgs = self.store.media(thread, what, before, 60)?;
+                let end = msgs.len() < 60;
+                self.emit(Event::Media { thread, what, msgs, end });
                 Ok(())
             }
             Cmd::Find(thread, query) => {

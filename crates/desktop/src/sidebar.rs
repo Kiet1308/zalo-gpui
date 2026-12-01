@@ -4,7 +4,7 @@ use crate::{
     model::{Changed, Dialog, Model, Update},
     settings::{self, Settings, ThemeChoice},
     text,
-    theme::{Colors, appear, colors, icon},
+    theme::{Colors, appear, colors, icon, pt},
 };
 use gpui::{
     AnyElement, App, Context, Entity, FontWeight, HighlightStyle, MouseButton, MouseDownEvent, ObjectFit, Pixels,
@@ -67,7 +67,7 @@ pub fn avatar(url: &str, name: &str, size: f32, c: &Colors, window: &Window, cx:
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(size * 0.36))
+            .text_size(pt(size * 0.36))
             .font_weight(FontWeight::SEMIBOLD)
             .child(text::initials(name))
             .into_any_element(),
@@ -331,13 +331,13 @@ impl Sidebar {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(14.))
+                                    .text_size(pt(14.))
                                     .when(bold, |d| d.font_weight(FontWeight::SEMIBOLD))
                                     .child(marked(v.title, &self.query, &c)),
                             )
                             .when(v.pinned, |d| d.child(icon("pin", 13., c.muted)))
                             .when(v.muted, |d| d.child(icon("muted", 13., c.muted)))
-                            .child(div().flex_none().text_size(px(11.)).text_color(c.muted).child(v.right)),
+                            .child(div().flex_none().text_size(pt(11.)).text_color(c.muted).child(v.right)),
                     )
                     .child(
                         div()
@@ -349,7 +349,7 @@ impl Sidebar {
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(pt(12.5))
                                     .text_color(if bold { c.text } else { c.muted })
                                     .flex()
                                     .gap_1()
@@ -368,13 +368,13 @@ impl Sidebar {
                                         .rounded_full()
                                         .bg(if v.muted { c.muted } else { c.danger })
                                         .text_color(gpui::white())
-                                        .text_size(px(11.))
+                                        .text_size(pt(11.))
                                         .child(badge),
                                 )
                             }),
                     ),
             );
-        div().w_full().h(px(ROW)).px_2().child(row).into_any_element()
+        div().w_full().h(pt(ROW)).px_2().child(row).into_any_element()
     }
 
     /// Closes whatever is open on top of the list.
@@ -404,7 +404,7 @@ impl Sidebar {
                 .flex()
                 .items_center()
                 .gap_2()
-                .text_size(px(13.))
+                .text_size(pt(13.))
                 .cursor_pointer()
                 .hover(|s| s.bg(c.hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -481,15 +481,15 @@ impl Sidebar {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(div().truncate().text_size(px(14.)).child(r.who.name))
-                    .child(div().truncate().text_size(px(12.5)).text_color(c.muted).child(sub)),
+                    .child(div().truncate().text_size(pt(14.)).child(r.who.name))
+                    .child(div().truncate().text_size(pt(12.5)).text_color(c.muted).child(sub)),
             )
             .when(!r.sent, |d| d.child(tool("accept", "check", c.accent, Some(true))))
             .child(match r.sent {
                 true => tool("undo", "close", c.muted, None),
                 false => tool("refuse", "close", c.muted, Some(false)),
             });
-        div().w_full().h(px(ROW)).px_2().child(row).into_any_element()
+        div().w_full().h(pt(ROW)).px_2().child(row).into_any_element()
     }
 
     /// The lists of the current tab.
@@ -515,7 +515,7 @@ impl Sidebar {
                 .px_3()
                 .py(px(4.))
                 .rounded_full()
-                .text_size(px(12.))
+                .text_size(pt(12.))
                 .cursor_pointer()
                 .when(on, |d| d.bg(c.selected).text_color(c.accent).font_weight(FontWeight::MEDIUM))
                 .when(!on, |d| d.text_color(c.muted).hover(|s| s.bg(c.hover)))
@@ -544,7 +544,7 @@ impl Sidebar {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .text_size(px(12.))
+                .text_size(pt(12.))
                 .child(text)
                 .when_some(part, |d, p| d.child(bar.child(div().h_full().w(relative(p)).bg(c.accent))))
                 .into_any_element(),
@@ -570,6 +570,25 @@ impl Sidebar {
                 .on_click(cx.listener(move |_, _, window, cx| settings::set_theme(choice, window, cx)))
                 .child(label)
         });
+        let size = match cx.global::<Settings>().scale {
+            0 => 100,
+            n => n,
+        };
+        let sizes = [("Nhỏ", 90), ("Vừa", 100), ("Lớn", 115), ("Rất lớn", 130)].map(|(label, percent)| {
+            let on = percent == size;
+            div()
+                .id(label)
+                .flex_1()
+                .py(px(5.))
+                .rounded_md()
+                .flex()
+                .justify_center()
+                .cursor_pointer()
+                .when(on, |d| d.bg(c.accent).text_color(c.on_accent))
+                .when(!on, |d| d.hover(|s| s.bg(c.hover)))
+                .on_click(cx.listener(move |_, _, _, cx| settings::set_scale(percent, cx)))
+                .child(label)
+        });
         div()
             .mx_3()
             .mb_2()
@@ -579,8 +598,9 @@ impl Sidebar {
             .flex()
             .flex_col()
             .gap_3()
-            .text_size(px(12.5))
+            .text_size(pt(12.5))
             .child(div().flex().flex_col().gap_1().child("Giao diện").child(div().flex().gap_1().children(themes)))
+            .child(div().flex().flex_col().gap_1().child("Cỡ chữ").child(div().flex().gap_1().children(sizes)))
             .map(|d| self.autostart_row(d, cx))
             .child(switch("sound", "Âm báo tin mới", !cx.global::<Settings>().quiet, &c).on_click(cx.listener(
                 |_, _, _, cx| {
@@ -841,7 +861,7 @@ impl Render for Sidebar {
                                     .gap_2()
                                     .rounded_full()
                                     .bg(c.bg)
-                                    .text_size(px(13.))
+                                    .text_size(pt(13.))
                                     .child(icon("search", 15., c.muted))
                                     .child(
                                         div()
@@ -868,7 +888,7 @@ impl Render for Sidebar {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .text_size(px(12.5))
+                                .text_size(pt(12.5))
                                 .child("Đăng xuất sẽ xoá toàn bộ tin nhắn đã lưu trên máy này.")
                                 .child(
                                     div()
@@ -897,7 +917,7 @@ impl Render for Sidebar {
                                 .w(relative(1.))
                                 .flex()
                                 .justify_center()
-                                .text_size(px(13.))
+                                .text_size(pt(13.))
                                 .text_color(c.muted)
                                 .child(empty),
                         )

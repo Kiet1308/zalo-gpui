@@ -1,6 +1,6 @@
 //! Local message store. History lives on disk; the UI only ever holds the page it shows.
 
-use crate::{Body, Contact, Conv, Kind, Message, Result, Status, Thread};
+use crate::{Body, Contact, Conv, Kind, Media, Message, Result, Status, Thread};
 use rusqlite::{Connection, OptionalExtension, Row, functions::FunctionFlags, params};
 use std::path::{Path, PathBuf};
 
@@ -467,6 +467,27 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// One page of what was sent in a conversation, newest first.
+    pub fn media(&self, t: Thread, what: Media, before: Option<(i64, u64)>, limit: u32) -> Result<Vec<Message>> {
+        let (join, wanted) = match what {
+            Media::Photos => ("", "body ->> 't' IN ('Photo', 'Video')"),
+            Media::Files => ("", "body ->> 't' = 'File'"),
+            Media::Links => {
+                ("JOIN find ON row = msg.rowid", "instr(text, 'http') AND body ->> 't' IN ('Link', 'Text')")
+            }
+        };
+        let columns: Vec<String> = MSG_COLS.split(", ").map(|c| format!("msg.{c}")).collect();
+        let sql = format!(
+            "SELECT {} FROM msg INDEXED BY msg_ts {join} WHERE kind = ? AND conv = ? AND (msg.ts, id) < (?, ?) AND id > 0
+             AND {wanted} ORDER BY msg.ts DESC, id DESC LIMIT ?",
+            columns.join(", ")
+        );
+        let (ts, id) = before.map_or((i64::MAX, i64::MAX), |(ts, id)| (ts, id as i64));
+        let mut q = self.0.prepare_cached(&sql)?;
+        let rows = q.query_map(params![t.kind as u8, t.id as i64, ts, id, limit], msg_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     // ---- stickers ----
 
     pub fn sticker(&self, id: u64) -> Option<String> {
@@ -698,6 +719,29 @@ mod tests {
             s.put_msg(T, &echo, false).unwrap();
             assert_eq!(s.msg(T, 9).unwrap().unwrap().body, voice("https://x.dlfl.vn/a", 2500), "{echo_first}");
         }
+    }
+
+    #[test]
+    fn media_are_listed_by_kind_and_page() {
+        let s = store();
+        let put = |id: u64, body: Body| {
+            let mut m = msg(id, id, id as i64, "");
+            m.body = body;
+            s.put_msg(T, &m, false).unwrap();
+        };
+        let photo = || Body::Photo { url: "u".into(), thumb: "t".into(), w: 1, h: 1, caption: String::new() };
+        (1..=5).for_each(|i| put(i, photo()));
+        put(6, Body::File { url: "u".into(), name: "a".into(), size: 1 });
+        put(7, Body::Text { text: "xem HTTPS://a.vn nhé".into() });
+        put(8, Body::Text { text: "không có".into() });
+        put(9, Body::Link { url: "https://b.vn".into(), title: "b".into(), desc: "".into(), thumb: "".into() });
+        s.recall(T, 4).unwrap();
+        let ids = |what, before| s.media(T, what, before, 3).unwrap().iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(ids(Media::Photos, None), [5, 3, 2]);
+        assert_eq!(ids(Media::Photos, Some((2, 2))), [1]);
+        assert_eq!(ids(Media::Files, None), [6]);
+        assert_eq!(ids(Media::Links, None), [9, 7]);
+        assert!(s.media(Thread { id: 1, ..T }, Media::Photos, None, 3).unwrap().is_empty());
     }
 
     #[test]
