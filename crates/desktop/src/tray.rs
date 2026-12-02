@@ -22,7 +22,13 @@ use std::{
 };
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM},
+        Graphics::Gdi::{
+            ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateCompatibleDC,
+            CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, FW_BOLD, GdiFlush,
+            GetTextExtentPoint32W, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextAlign, SetTextColor,
+            TA_BASELINE, TA_CENTER, TRANSPARENT, TextOutW,
+        },
         System::{
             LibraryLoader::GetModuleHandleW,
             Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW},
@@ -67,6 +73,10 @@ thread_local! {
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static LAST: Mutex<Option<Thread>> = Mutex::new(None);
 static UNREAD: AtomicU32 = AtomicU32::new(0);
+/// The tray icon now shown, freed when another takes its place.
+static ICON: AtomicIsize = AtomicIsize::new(0);
+/// The number last put on the taskbar button.
+static OVERLAY: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Broadcast by Explorer when it starts again and has forgotten every icon.
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
 
@@ -281,10 +291,20 @@ fn add_icon(hwnd: HWND) {
     let mut data = icon_data(hwnd);
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = WM_TRAY;
-    data.hIcon = make_icon();
+    data.hIcon = make_icon(UNREAD.load(Ordering::Relaxed));
     data.szTip = tip(UNREAD.load(Ordering::Relaxed));
     // SAFETY: `data` is fully initialised and outlives the call.
     unsafe { Shell_NotifyIconW(NIM_ADD, &data) };
+    keep_icon(data.hIcon);
+}
+
+/// Frees the icon shown before this one.
+fn keep_icon(icon: HICON) {
+    let old = ICON.swap(icon as isize, Ordering::Relaxed);
+    if old != 0 {
+        // SAFETY: the shell no longer shows the old icon.
+        unsafe { DestroyIcon(old as HICON) };
+    }
 }
 
 fn tip(unread: u32) -> [u16; 128] {
@@ -294,17 +314,68 @@ fn tip(unread: u32) -> [u16; 128] {
     text
 }
 
-/// Shows the number of unread messages when the mouse is over the icon.
+/// Shows the number of unread messages on the icon and when the mouse is over it.
 pub fn unread(n: u32) {
     let hwnd = WINDOW.load(Ordering::Acquire);
     if UNREAD.swap(n, Ordering::Relaxed) == n || hwnd == 0 {
         return;
     }
     let mut data = icon_data(hwnd as HWND);
-    data.uFlags = NIF_TIP;
+    data.uFlags = NIF_TIP | NIF_ICON;
     data.szTip = tip(n);
+    data.hIcon = make_icon(n);
     // SAFETY: `data` is fully initialised and outlives the call.
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    keep_icon(data.hIcon);
+}
+
+/// Puts the number of unread messages on the app's taskbar button, which Windows shows at its lower right.
+pub fn overlay(hwnd: HWND, n: u32) {
+    use windows::Win32::{
+        Foundation::HWND as Hwnd,
+        System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
+        UI::{
+            Shell::{ITaskbarList3, TaskbarList},
+            WindowsAndMessaging::HICON as Hicon,
+        },
+    };
+    thread_local! {
+        // SAFETY: the window's thread has COM ready, as gpui needs it for dragging files.
+        static BAR: Option<ITaskbarList3> = unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) }
+            .ok()
+            .filter(|b: &ITaskbarList3| unsafe { b.HrInit() }.is_ok());
+    }
+    if OVERLAY.load(Ordering::Relaxed) == n {
+        return;
+    }
+    BAR.with(|bar| {
+        let Some(bar) = bar else { return };
+        // SAFETY: plain size query.
+        let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as usize;
+        let icon = if n > 0 {
+            let mut bits = vec![0; size * size * 4];
+            let half = size as f32 / 2.;
+            badge(&mut bits, size, (half, half), half, 0., &if n > 99 { "99+".into() } else { n.to_string() });
+            icon(&bits, size)
+        } else {
+            null_mut()
+        };
+        let text = windows_core::HSTRING::from(if n > 0 { format!("{n} tin chưa đọc") } else { String::new() });
+        // SAFETY: the taskbar copies the icon, which is freed right after.
+        let done = unsafe { bar.SetOverlayIcon(Hwnd(hwnd), Hicon(icon), &text) }.is_ok();
+        if !icon.is_null() {
+            // SAFETY: made above and no longer used.
+            unsafe { DestroyIcon(icon) };
+        }
+        if done {
+            OVERLAY.store(n, Ordering::Relaxed);
+        }
+    });
+}
+
+/// Puts the number on the taskbar button again at the next chance, as after the button was made anew.
+pub fn renew_overlay() {
+    OVERLAY.store(u32::MAX, Ordering::Relaxed);
 }
 
 /// Also called on exit paths that skip the message loop, so no dead icon stays behind.
@@ -340,7 +411,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_POWERBROADCAST if wp as u32 == PBT_APMRESUMEAUTOMATIC => emit(TrayEvent::Wake),
-        _ if msg != 0 && msg == TASKBAR.load(Ordering::Relaxed) => add_icon(hwnd),
+        _ if msg != 0 && msg == TASKBAR.load(Ordering::Relaxed) => {
+            renew_overlay();
+            add_icon(hwnd);
+        }
         // SAFETY: forwards the unmodified arguments.
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -367,10 +441,128 @@ fn menu(hwnd: HWND) {
     }
 }
 
-fn make_icon() -> HICON {
-    let bits = crate::logo::pixels(32);
-    // SAFETY: both buffers cover 32x32 pixels at the given depths.
-    unsafe { CreateIcon(null_mut(), 32, 32, 1, 32, [0u8; 128].as_ptr(), bits.as_ptr()) }
+/// The app mark, with the number of unread messages at its upper right.
+fn make_icon(unread: u32) -> HICON {
+    // SAFETY: plain size query.
+    let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64) as usize;
+    let mut bits = crate::logo::pixels(size);
+    if unread > 0 {
+        // Small enough that two digits would not read.
+        let label = if unread > 9 { "9+".into() } else { unread.to_string() };
+        let r = size as f32 * 0.4;
+        badge(&mut bits, size, (size as f32 - r, r), r, size as f32 / 16., &label);
+    }
+    icon(&bits, size)
+}
+
+fn icon(bits: &[u8], size: usize) -> HICON {
+    // Rows of the mask are whole 16 bit words.
+    let mask = vec![0u8; size.div_ceil(16) * 2 * size];
+    let side = size as i32;
+    // SAFETY: both buffers cover `size` x `size` pixels at the given depths.
+    unsafe { CreateIcon(null_mut(), side, side, 1, 32, mask.as_ptr(), bits.as_ptr()) }
+}
+
+/// Draws a red disc with `label` in it onto `size` x `size` BGRA pixels, with a clear `gap` around it.
+fn badge(bits: &mut [u8], size: usize, (x, y): (f32, f32), r: f32, gap: f32, label: &str) {
+    let ink = glyphs(label, size, (x, y), r * 2.);
+    // Of 16 points in the pixel, how many are within `r` of the centre.
+    let cover = |px: usize, py: usize, r: f32| {
+        let inside = (0..16).filter(|s| {
+            let (sx, sy) = (px as f32 + (s % 4) as f32 / 4. + 0.125, py as f32 + (s / 4) as f32 / 4. + 0.125);
+            (sx - x).powi(2) + (sy - y).powi(2) <= r * r
+        });
+        inside.count() as f32 / 16.
+    };
+    for (i, p) in bits.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (px, py) = (i % size, i / size);
+        let disc = cover(px, py, r);
+        let under = p[3] as f32 / 255. * (1. - cover(px, py, r + gap));
+        let a = disc + under * (1. - disc);
+        let white = ink[i] as f32 / 255.;
+        // Blue, green, red: a red that white reads well on.
+        for (k, red) in [0x35_u8, 0x39, 0xe5].into_iter().enumerate() {
+            let top = red as f32 + (255. - red as f32) * white;
+            let c = if a > 0. { (top * disc + p[k] as f32 * under * (1. - disc)) / a } else { 0. };
+            p[k] = c.round() as u8;
+        }
+        p[3] = (a * 255.).round() as u8;
+    }
+}
+
+/// How much `text` in white bold covers each of `size` x `size` pixels, centred on `at` and no wider than
+/// most of `room`.
+fn glyphs(text: &str, size: usize, at: (f32, f32), room: f32) -> Vec<u8> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let side = size as i32;
+    // SAFETY: everything made here is selected out and freed before returning, and the pixels are read
+    // only while the bitmap lives.
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: side,
+                biHeight: -side,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+        if bitmap.is_null() || pixels.is_null() {
+            DeleteDC(dc);
+            return vec![0; size * size];
+        }
+        let first = SelectObject(dc, bitmap);
+        // The largest that fits: one digit fills the disc, more get smaller.
+        let mut em = (room * 0.8).round() as i32;
+        let font = loop {
+            let font = CreateFontW(
+                -em,
+                0,
+                0,
+                0,
+                FW_BOLD as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.into(),
+                OUT_DEFAULT_PRECIS.into(),
+                CLIP_DEFAULT_PRECIS.into(),
+                ANTIALIASED_QUALITY.into(),
+                0,
+                w!("Segoe UI"),
+            );
+            let before = SelectObject(dc, font);
+            let mut ext = SIZE::default();
+            GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut ext);
+            SelectObject(dc, before);
+            if ext.cx as f32 <= room * 0.86 || em <= 6 {
+                break font;
+            }
+            DeleteObject(font);
+            em -= 1;
+        };
+        let before = SelectObject(dc, font);
+        SetTextColor(dc, 0xffffff);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextAlign(dc, TA_CENTER | TA_BASELINE);
+        // Digits stand about 0.7 of the font size tall.
+        let base = at.1 + em as f32 * 0.35;
+        TextOutW(dc, at.0.round() as i32, base.round() as i32, wide.as_ptr(), wide.len() as i32);
+        GdiFlush();
+        let shown = std::slice::from_raw_parts(pixels as *const u8, size * size * 4);
+        let out = shown.as_chunks::<4>().0.iter().map(|p| p[1]).collect();
+        SelectObject(dc, before);
+        DeleteObject(font);
+        SelectObject(dc, first);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        out
+    }
 }
 
 // ---- start with Windows ----
@@ -429,5 +621,26 @@ mod tests {
         let args: Vec<String> = ["x", "--handoff", "--open", "1:77"].map(String::from).to_vec();
         assert_eq!(open_argument(&args), Some(Thread { kind: Kind::Group, id: 77 }));
         assert_eq!(open_argument(&args[..3]), None);
+    }
+
+    #[test]
+    fn badges_are_red_with_white_numbers() {
+        for (size, n) in [(16, "3"), (20, "42"), (24, "99+"), (32, "7")] {
+            let mut bits = vec![0; size * size * 4];
+            let half = size as f32 / 2.;
+            badge(&mut bits, size, (half, half), half, 0., n);
+            let at = |x: usize, y: usize| bits[(y * size + x) * 4..][..4].to_vec();
+            // Corners stay clear, the edge of the disc is red, and the number is there.
+            assert_eq!(at(0, 0)[3], 0, "{size}");
+            assert_eq!(at(size / 2, 1)[..3], [0x35, 0x39, 0xe5], "{size}");
+            let white = bits.as_chunks::<4>().0.iter().filter(|p| p[3] == 255 && p[0] > 0xc0 && p[1] > 0xc0).count();
+            assert!(white >= size / 2, "{size} {n} {white}");
+        }
+        // On the tray icon the disc keeps a clear ring from the mark.
+        let size = 32;
+        let mut bits = crate::logo::pixels(size);
+        badge(&mut bits, size, (21., 11.), 11., 2., "5");
+        assert_eq!(bits[(11 * size + 31) * 4 + 3], 0xff);
+        assert_eq!(bits[(23 * size + 21) * 4 + 3], 0);
     }
 }

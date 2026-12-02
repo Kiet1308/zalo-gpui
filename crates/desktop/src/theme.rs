@@ -101,6 +101,9 @@ pub fn apply(appearance: WindowAppearance, cx: &mut App) {
     cx.set_global(c);
     let t = &mut gpui_base::Theme::global_mut(cx).tokens.colors;
     t.background = c.panel;
+    // Behind tables in Markdown, among others.
+    t.surface = c.bg;
+    t.surface_foreground = c.text;
     t.foreground = c.text;
     t.muted_foreground = c.muted;
     t.primary = c.accent;

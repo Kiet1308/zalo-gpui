@@ -14,6 +14,11 @@ pub enum Block {
 
 const FENCE: &str = "```";
 
+/// Characters a language name after a fence is made of.
+fn tagged(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '+' | '#' | '-' | '_' | '.')
+}
+
 /// The parts of a message that has code in it. Empty when it has none, so most messages cost one search.
 pub fn blocks(text: &str) -> Vec<Block> {
     let (mut out, mut at) = (vec![], 0);
@@ -22,7 +27,6 @@ pub fn blocks(text: &str) -> Vec<Block> {
         // One that is not closed is just three characters.
         let Some(close) = text[start..].find(FENCE).map(|n| start + n) else { break };
         let inner = &text[start..close];
-        let tagged = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '#' | '-' | '_' | '.');
         let tag = match inner.split_once('\n') {
             Some((first, _)) if first.trim_end().chars().all(tagged) => start..start + first.trim_end().len(),
             _ => start..start,
@@ -44,6 +48,38 @@ pub fn blocks(text: &str) -> Vec<Block> {
     }
     if !out.is_empty() {
         push(&mut out, text, at..text.len());
+    }
+    out
+}
+
+/// Code in a message being written, where a fence not closed yet runs to the end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Drafted {
+    /// The opening fence with the language after it.
+    pub open: Range<usize>,
+    pub tag: Range<usize>,
+    pub body: Range<usize>,
+    pub close: Option<Range<usize>>,
+}
+
+impl Drafted {
+    /// Whether a caret here is in the code, where a new line belongs to it.
+    pub fn holds(&self, at: usize) -> bool {
+        self.open.end <= at && at <= self.body.end
+    }
+}
+
+pub fn drafted(text: &str) -> Vec<Drafted> {
+    let (mut out, mut at) = (vec![], 0);
+    while let Some(open) = text[at..].find(FENCE).map(|n| at + n) {
+        let start = open + FENCE.len();
+        let line = &text[start..text[start..].find('\n').map_or(text.len(), |n| start + n)];
+        let name = line.trim_end();
+        let tag = if name.chars().all(tagged) { start..start + name.len() } else { start..start };
+        let close = text[start..].find(FENCE).map(|n| start + n..start + n + FENCE.len());
+        let body = tag.end..close.as_ref().map_or(text.len(), |c| c.start);
+        at = close.as_ref().map_or(text.len(), |c| c.end);
+        out.push(Drafted { open: open..tag.end, tag, body, close });
     }
     out
 }
@@ -111,6 +147,26 @@ mod tests {
     fn a_list_shows_it_without_marks() {
         assert_eq!(plain("xem ```lua\n  print(1)\n``` nhé"), "xem print(1)  nhé");
         assert_eq!(plain("bình thường"), "bình thường");
+    }
+
+    #[test]
+    fn code_being_written() {
+        let text = "xem ```lua\nlocal a\n``` và ```py\nx";
+        let d = drafted(text);
+        assert_eq!(d.len(), 2);
+        let part = |r: &Range<usize>| &text[r.clone()];
+        assert_eq!((part(&d[0].open), part(&d[0].tag), part(&d[0].body)), ("```lua", "lua", "\nlocal a\n"));
+        assert_eq!((part(&d[1].tag), part(&d[1].body), d[1].close.clone()), ("py", "\nx", None));
+        assert!(!d[0].holds(4) && d[0].holds(10) && d[0].holds(19) && !d[0].holds(22) && d[1].holds(text.len()));
+        // Words after a fence are code, not a language.
+        let d = drafted("```x = 1```");
+        assert_eq!((d[0].tag.clone(), d[0].body.clone(), d[0].close.clone()), (3..3, 3..8, Some(8..11)));
+        assert!(drafted("không").is_empty());
+        for odd in ["```", "``````", "````ế", "ế```\r\n```ế`"] {
+            for d in drafted(odd) {
+                assert!(odd.get(d.open).is_some() && odd.get(d.body).is_some(), "{odd:?}");
+            }
+        }
     }
 
     #[test]

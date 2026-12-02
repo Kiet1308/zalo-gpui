@@ -174,6 +174,8 @@ fn runs(path: &Path) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Dialog {
     NewGroup,
+    /// A Markdown file, the one in [`Model::reading`].
+    Read,
     AddFriend,
     /// Makes the PIN that hidden conversations need, then hides this one.
     Pin(Thread),
@@ -286,6 +288,8 @@ pub struct Model {
     pub transfers: HashMap<String, Transfer>,
     /// Finished downloads by url.
     pub saved: HashMap<String, PathBuf>,
+    /// The Markdown file to be read in the app.
+    pub reading: Option<PathBuf>,
     /// Where drafts outlive the window, which is gone while the app waits in the tray.
     drafts_file: Option<PathBuf>,
     saving: Option<Task<()>>,
@@ -377,6 +381,7 @@ impl Model {
             drafts_file,
             transfers: HashMap::new(),
             saved: HashMap::new(),
+            reading: None,
             first,
             notice_id: 0,
             lists_changed: false,
@@ -523,7 +528,8 @@ impl Model {
     pub fn open_file(&mut self, url: &str, name: &str, open: bool, cx: &mut Context<Self>) {
         if let Some(path) = self.saved.get(url) {
             if path.is_file() {
-                return show_file(path, cx);
+                let path = path.clone();
+                return self.show(path, cx);
             }
             // Moved or deleted since.
             self.saved.remove(url);
@@ -533,6 +539,15 @@ impl Model {
             self.send(Cmd::Download { url: url.to_owned(), name: name.to_owned(), open });
             cx.emit(Changed::Transfers);
         }
+    }
+
+    /// Markdown is read in the app, the rest opens with what Windows has for it.
+    fn show(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if crate::doc::readable(&path) {
+            self.reading = Some(path);
+            return cx.emit(Changed::Dialog(Dialog::Read));
+        }
+        show_file(&path, cx);
     }
 
     pub fn send(&self, cmd: Cmd) {
@@ -869,7 +884,7 @@ impl Model {
             Event::Downloaded { url, path, open } => {
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 if open {
-                    show_file(&path, cx);
+                    self.show(path.clone(), cx);
                 } else {
                     self.notify_user(format!("Đã tải {name}"), cx);
                 }

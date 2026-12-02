@@ -6,6 +6,7 @@ mod bench;
 mod chat;
 mod clipboard;
 mod code;
+mod doc;
 #[cfg(windows)]
 mod film;
 mod friend;

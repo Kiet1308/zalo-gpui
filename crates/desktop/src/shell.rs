@@ -3,6 +3,7 @@
 use crate::{
     audio::AudioHandle,
     chat::Chat,
+    doc::Reader,
     friend::{AddFriend, Close},
     model::{Changed, Dialog, Login, Model},
     picker::{Done, Picker, Purpose},
@@ -135,6 +136,17 @@ impl Shell {
             }),
         ];
         settings::apply_theme(window, cx);
+        // The taskbar button may not have been there when the number was first put on it.
+        #[cfg(windows)]
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            this.update_in(cx, |this, window, cx| {
+                crate::tray::renew_overlay();
+                title(this.model.read(cx).unread(), window);
+            })
+            .ok();
+        })
+        .detach();
         let active = window.is_window_active();
         model.update(cx, |m, _| m.window_active = active);
         let composer = cx.new(|cx| Chat::field(window, cx));
@@ -196,6 +208,16 @@ impl Shell {
             }
             Dialog::AddFriend => {
                 let view = cx.new(|cx| AddFriend::new(model, window, cx));
+                let sub =
+                    cx.subscribe_in(&view, window, |this, _, _: &Close, window, cx| this.close_dialog(window, cx));
+                (view.into(), sub)
+            }
+            Dialog::Read => {
+                let path = model.update(cx, |m, _| m.reading.take());
+                let Some(reader) = path.and_then(Reader::new) else {
+                    return model.update(cx, |m, cx| m.notify_user("Không đọc được tệp này", cx));
+                };
+                let view = cx.new(|_| reader);
                 let sub =
                     cx.subscribe_in(&view, window, |this, _, _: &Close, window, cx| this.close_dialog(window, cx));
                 (view.into(), sub)
@@ -496,7 +518,12 @@ fn title(unread: u32, window: &mut Window) {
     let t = if unread > 0 { format!("({unread}) Zalo GPUI") } else { "Zalo GPUI".into() };
     window.set_window_title(&t);
     #[cfg(windows)]
-    crate::tray::unread(unread);
+    {
+        crate::tray::unread(unread);
+        if let Some(hwnd) = settings::hwnd(window) {
+            crate::tray::overlay(hwnd, unread);
+        }
+    }
 }
 
 fn alert(window: &Window, cx: &gpui::App) {
