@@ -19,10 +19,10 @@ use crate::{
     tip::tip,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
+    AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle,
     FontWeight, HighlightStyle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
     PathPromptOptions, Pixels, Point, ScrollHandle, SharedString, StyleRefinement, Subscription, Task, Window,
-    anchored, deferred, div, img, point, prelude::*, px,
+    anchored, deferred, div, img, prelude::*, px,
 };
 use gpui_base::input::{
     IndentInline, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp, Paste, TextDecoration,
@@ -237,10 +237,6 @@ pub struct Chat {
     suggest_at: usize,
     /// The suggestion that Enter takes.
     pick: usize,
-    /// First and last line of each piece of code being written, which get a panel behind them.
-    code_rows: Vec<(usize, usize)>,
-    /// Code was begun and not closed yet.
-    in_code: bool,
     _subs: [Subscription; 3],
 }
 
@@ -357,8 +353,6 @@ impl Chat {
             suggest: vec![],
             suggest_at: 0,
             pick: 0,
-            code_rows: vec![],
-            in_code: false,
             _subs: subs,
         }
     }
@@ -925,18 +919,18 @@ impl Chat {
         });
     }
 
-    /// Colours the code in the field, and notes the lines it takes for the panel behind it.
+    /// Colours the code in the field and fades its fences, and changes nothing else about the field.
     fn mark_code(&mut self, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value();
+        let i = self.input.read(cx);
+        let text = i.value();
         let found = blocks::drafted(&text);
-        if found.is_empty() && self.code_rows.is_empty() {
+        if found.is_empty() && i.decorations().is_empty() {
             return;
         }
         let c = colors(cx);
         let dark = c.text.l > 0.5;
         let faint = HighlightStyle { color: Some(c.muted), ..Default::default() };
-        let row = |at: usize| text.as_bytes()[..at].iter().filter(|b| **b == b'\n').count();
-        let (mut marks, mut rows) = (vec![], vec![]);
+        let mut marks = vec![];
         for d in &found {
             marks.push(TextDecoration::new(d.open.clone(), faint));
             if let Some(lang) = code::tagged(&text[d.tag.clone()]) {
@@ -946,20 +940,8 @@ impl Chat {
                     .extend(parts.map(|(r, p)| TextDecoration::new(at + r.start..at + r.end, preview::color(p, dark))));
             }
             marks.extend(d.close.clone().map(|r| TextDecoration::new(r, faint)));
-            // Words before the fence on its line are not code.
-            let line = text[..d.open.start].rfind('\n').map_or(0, |n| n + 1);
-            let first = row(d.open.start) + !text[line..d.open.start].trim().is_empty() as usize;
-            let last = row(d.close.as_ref().map_or(text.len(), |r| r.end));
-            if first <= last {
-                rows.push((first, last));
-            }
         }
-        let open = found.last().is_some_and(|d| d.close.is_none());
         self.input.update(cx, |i, cx| i.set_decorations(marks, cx));
-        if rows != self.code_rows || open != self.in_code {
-            (self.code_rows, self.in_code) = (rows, open);
-            cx.notify();
-        }
     }
 
     fn typed(&mut self, cx: &mut Context<Self>) {
@@ -1582,15 +1564,6 @@ impl Chat {
             })
             .when(length >= OFFER, |d| d.child(self.long_text_bar(length, cx)))
             .when(!self.suggest.is_empty(), |d| d.child(self.mention_panel(cx)))
-            .when(self.in_code, |d| {
-                d.child(
-                    div()
-                        .px_3()
-                        .text_size(pt(11.5))
-                        .text_color(c.muted)
-                        .child("Đang viết mã  ·  Enter xuống dòng  ·  Ctrl+Enter gửi"),
-                )
-            })
             .when(panel == Some(Panel::Emoji), |d| d.child(self.emoji_panel(cx)))
             .children(self.stickers.as_ref().filter(|_| panel == Some(Panel::Stickers)).map(|s| {
                 let style = StyleRefinement::default().w_full().h(stickers::height(window));
@@ -1623,13 +1596,11 @@ impl Chat {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .relative()
                             .px_3()
                             .py(px(7.))
                             .rounded(px(17.))
                             .bg(c.bg)
                             .text_size(pt(14.))
-                            .when(!self.code_rows.is_empty(), |d| d.child(self.code_panels(cx)))
                             .capture_action(cx.listener(Self::paste))
                             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
                             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
@@ -1656,31 +1627,6 @@ impl Chat {
                     .into_any_element(),
             })
             .into_any_element()
-    }
-
-    /// Panels behind the code in the field. Painted after the field has laid out this frame, so they never lag.
-    fn code_panels(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let c = colors(cx);
-        let (input, rows) = (self.input.clone(), self.code_rows.clone());
-        let paint = move |area: Bounds<Pixels>, _: (), window: &mut Window, cx: &mut App| {
-            let i = input.read(cx);
-            let field = i.input_bounds();
-            for &(first, last) in &rows {
-                let top = (first..=last).find_map(|r| i.row_bounds(r));
-                let bottom = (first..=last).rev().find_map(|r| i.row_bounds(r));
-                let (Some(top), Some(bottom)) = (top, bottom) else { continue };
-                let (y0, y1) = (
-                    (top.top() - px(2.)).max(area.top() + px(3.)),
-                    (bottom.bottom() + px(2.)).min(area.bottom() - px(3.)),
-                );
-                if y1 <= y0 {
-                    continue;
-                }
-                let shape = Bounds::from_corners(point(field.left() - px(6.), y0), point(field.right() + px(6.), y1));
-                window.paint_quad(gpui::quad(shape, px(8.), c.panel, px(1.), c.border, gpui::BorderStyle::Solid));
-            }
-        };
-        gpui::canvas(|_, _, _| (), paint).absolute().inset_0()
     }
 
     /// What will be sent along: pictures as tiles, the rest as cards.
