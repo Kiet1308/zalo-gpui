@@ -1,5 +1,5 @@
-//! Updates from the project's releases. The repository is private, so the GitHub program of the person who is signed
-//! in to it does the talking; without it there are no updates, and nothing else changes.
+//! Updates from the project's public releases, fetched with the `curl` that comes with Windows 10 and 11. Without it
+//! there are no updates, and nothing else changes.
 
 use std::{
     path::{Path, PathBuf},
@@ -28,9 +28,9 @@ fn parse(tag: &str) -> Option<(u32, u32, u32)> {
     parts.next().is_none().then_some(v)
 }
 
-fn gh(args: &[&str]) -> Option<Vec<u8>> {
-    let mut cmd = Command::new("gh");
-    cmd.args(args);
+fn curl(args: &[&str]) -> Option<Vec<u8>> {
+    let mut cmd = Command::new("curl");
+    cmd.args(["-fsSL", "--retry", "2", "--max-time", "900"]).args(args);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -43,7 +43,7 @@ fn gh(args: &[&str]) -> Option<Vec<u8>> {
 
 /// The newest release, when it is newer than this program. Blocks; not for the main thread.
 pub fn check() -> Option<Release> {
-    let answer = gh(&["api", &format!("repos/{REPO}/releases/latest")])?;
+    let answer = curl(&[&format!("https://api.github.com/repos/{REPO}/releases/latest")])?;
     let r = release(&answer)?;
     (r.version > current()).then_some(r)
 }
@@ -67,10 +67,9 @@ pub fn install(r: &Release) -> Result<(), String> {
 fn install_to(r: &Release, exe: &Path) -> Result<(), String> {
     let dir = std::env::temp_dir().join("zalo-gpui").join(format!("update-{}", r.tag));
     std::fs::create_dir_all(&dir).map_err(|e| format!("Không tạo được thư mục tạm: {e}"))?;
-    let to = dir.to_string_lossy().into_owned();
-    gh(&["release", "download", &r.tag, "--repo", REPO, "--pattern", FILE, "--dir", &to, "--clobber"])
-        .ok_or("Không tải được bản mới")?;
     let new = dir.join(FILE);
+    let url = format!("https://github.com/{REPO}/releases/download/{}/{FILE}", r.tag);
+    curl(&["-o", &new.to_string_lossy(), &url]).ok_or("Không tải được bản mới")?;
     let done = verify(&new, &r.digest).and_then(|()| replace(&new, exe));
     let _ = std::fs::remove_dir_all(&dir);
     done
@@ -132,9 +131,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs a signed-in gh and a release"]
+    #[ignore = "needs the network and a release"]
     fn the_latest_release_installs() {
-        let r = release(&gh(&["api", &format!("repos/{REPO}/releases/latest")]).unwrap()).unwrap();
+        let r = release(&curl(&[&format!("https://api.github.com/repos/{REPO}/releases/latest")]).unwrap()).unwrap();
         let dir = std::env::temp_dir().join(format!("zalo-latest-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("app.exe");
