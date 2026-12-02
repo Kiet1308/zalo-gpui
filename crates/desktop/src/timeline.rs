@@ -670,7 +670,9 @@ impl Timeline {
                 div().w(px(32.)).flex_none().into_any_element()
             }
         });
-        let bare = matches!(m.body, Body::Sticker { .. } | Body::Photo { .. } | Body::Video { .. });
+        // A photo with words under it gets a bubble for them.
+        let bare = matches!(&m.body, Body::Sticker { .. } | Body::Video { .. })
+            || matches!(&m.body, Body::Photo { caption, .. } if caption.is_empty());
         let status = mine.then(|| {
             let mark = match state {
                 Status::Sending => icon("clock", 12., muted),
@@ -900,12 +902,17 @@ impl Timeline {
                 let pic = picture(("photo", ix), if thumb.is_empty() { url } else { thumb }, w, h, c, window, cx)
                     .children(self.bar(url, c, cx))
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(Ask::View(full.clone()))));
+                if it.text.is_empty() {
+                    return pic.into_any_element();
+                }
+                // Four pixels inside the bubble's edge, and the words wrap at the photo's width.
                 div()
+                    .w(px((w - 16.).max(160.)))
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(pic)
-                    .when(!it.text.is_empty(), |d| d.child(rich_text(ix, it, c, &self.needle)))
+                    .child(pic.mx(px(-8.)).mt(px(-3.)))
+                    .child(rich_text(ix, it, c, &self.needle))
                     .into_any_element()
             }
             Body::Video { url, thumb, w, h, .. } => {
