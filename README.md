@@ -27,7 +27,7 @@
 
 Cần Windows 10 hoặc 11, bản 64-bit.
 
-Lưu ý: Zalo chỉ cho mỗi tài khoản **một** phiên trên máy tính. Đăng nhập ở đây sẽ đăng xuất Zalo PC hoặc Zalo Web đang mở ở máy khác, và ngược lại.
+Lưu ý: Zalo chỉ cho mỗi tài khoản **một** phiên trên máy tính. Đăng nhập ở đây có thể đăng xuất phiên Zalo đang mở trên một máy tính khác, và ngược lại.
 
 ### Dữ liệu và quyền riêng tư
 
