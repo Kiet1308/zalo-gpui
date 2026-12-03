@@ -2,6 +2,7 @@ use crate::{
     audio::{AudioHandle, LONGEST, Recorder},
     clipboard::Picture,
     code,
+    emoji::{self, EmojiPanel},
     group::GroupPanel,
     images,
     media::{MediaPanel, Show},
@@ -35,16 +36,6 @@ use std::{
 use zalo_core::{
     Body, Cmd, Contact, Kind, Message, REACTIONS, Status, Thread, blocks, reaction_emoji, video::is_video,
 };
-
-/// Faces, hands, hearts, animals and nature, food, things, signs.
-const EMOJI: &str = "😀 😃 😄 😁 😆 😅 😂 🤣 😊 😇 🙂 🙃 😉 😌 😍 🥰 😘 😗 😙 😚 😋 😛 😝 😜 🤪 🤨 🧐 🤓 😎 🤩 🥳 😏 😒 😞 \
-    😔 😟 😕 🙁 😣 😖 😫 😩 🥺 😢 😭 😤 😠 😡 🤬 🤯 😳 🥵 🥶 😱 😨 😰 😥 😓 🤗 🤔 🤭 🤫 🤥 😶 😐 😑 😬 🙄 😯 😦 😮 😲 🥱 😴 🤤 😪 \
-    😵 🤐 🥴 🤢 🤮 🤧 😷 🤒 🤕 🤑 🤠 😈 👿 🤡 💩 👻 💀 👽 🤖 🎃 😺 😸 😹 😻 😼 😽 🙀 😿 😾 \
-    👍 👎 👌 🤏 ✌️ 🤞 🤟 🤘 🤙 👈 👉 👆 👇 ☝️ ✋ 🖐️ 👋 ✊ 👊 🤛 🤜 👏 🙌 👐 🤝 🙏 ✍️ 💪 👀 👄 💋 🙋 🤦 🤷 🙅 🙆 💁 🙇 💃 🕺 👫 👨‍👩‍👧 \
-    ❤️ 🧡 💛 💚 💙 💜 🖤 🤍 🤎 💔 ❣️ 💕 💞 💓 💗 💖 💘 💝 💟 💯 💢 💥 💫 💦 💨 💬 💤 🔥 ✨ 🌟 ⭐ 🎉 🎊 🎁 🎂 🎈 🏆 🥇 \
-    🐶 🐱 🐭 🐰 🦊 🐻 🐼 🐯 🦁 🐮 🐷 🐸 🐵 🐔 🐧 🐦 🦄 🐝 🦋 🐢 🐍 🐙 🐬 🐳 🌹 🌸 🌷 🌻 🌲 🍀 🌞 🌙 🌈 ☁️ ⛄ ⚡ 🌊 \
-    🍎 🍊 🍌 🍉 🍇 🍓 🍒 🍑 🥭 🍍 🥑 🍔 🍟 🍕 🌭 🍜 🍚 🍣 🍰 🍫 🍭 🍿 ☕ 🍵 🍺 🍻 🥂 🍷 ⚽ 🏀 🎮 🎲 🎵 🎤 🎧 📷 📱 💻 📚 ✏️ 📌 \
-    📎 🔒 🔑 💡 💰 💸 🚗 🛵 ✈️ 🚀 🏠 🏥 🏫 ⏰ 📅 ✅ ❌ ❓ ❗ ⚠️ 🆗 🔔 ♻️ 🇻🇳";
 
 /// From here on a text file is offered, and past the second one Enter turns the text into it.
 /// The server does not announce its own limit, so plain text always stays possible.
@@ -204,6 +195,7 @@ pub struct Chat {
     pub timeline: Entity<Timeline>,
     pub input: Entity<TextareaState>,
     stickers: Option<(Entity<StickerPanel>, Subscription)>,
+    emoji: Option<(Entity<EmojiPanel>, Subscription)>,
     files: Vec<Attach>,
     /// Enter was pressed while a picture was still being converted.
     send_when_ready: bool,
@@ -232,9 +224,12 @@ pub struct Chat {
     shown_head: Head,
     typing: Option<(String, Task<()>)>,
     last_typing: Option<Instant>,
-    /// Group members matching the `@name` being typed, and where it starts.
-    suggest: Vec<(u64, String)>,
+    /// Emoji matching the `:name` being typed, or group members matching the `@name`: what Tab or Enter puts in
+    /// its place, the emoji shown before it and the line shown. `suggest_at` is where it starts.
+    suggest: Vec<(String, SharedString, SharedString)>,
     suggest_at: usize,
+    /// What the field held after its last change, to tell a `:` just typed from an undo or a paste.
+    last: SharedString,
     /// The suggestion that Enter takes.
     pick: usize,
     _subs: [Subscription; 3],
@@ -302,7 +297,7 @@ impl Chat {
                     this.new_line(window, cx)
                 }
                 InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                InputEvent::Change => this.typed(cx),
+                InputEvent::Change => this.typed(window, cx),
                 _ => {}
             }),
         ];
@@ -328,6 +323,7 @@ impl Chat {
             timeline,
             input,
             stickers: None,
+            emoji: None,
             files,
             send_when_ready: false,
             plain: false,
@@ -352,6 +348,7 @@ impl Chat {
             last_typing: None,
             suggest: vec![],
             suggest_at: 0,
+            last: SharedString::default(),
             pick: 0,
             _subs: subs,
         }
@@ -363,6 +360,7 @@ impl Chat {
         self.shown_head = self.head(cx);
         self.count_folders(cx);
         let draft = self.model.read(cx).drafts.get(&self.thread).map(|d| d.text.clone()).unwrap_or_default();
+        self.last = draft.clone();
         self.input.update(cx, |i, cx| {
             let end = draft.len();
             i.set_value(draft, window, cx);
@@ -855,52 +853,100 @@ impl Chat {
         .detach();
     }
 
-    /// The `@name` the caret is in: where it starts, and what there is of it.
-    fn mention_here(&self, cx: &App) -> Option<(usize, String)> {
+    /// The `:emoji` or `@name` the caret is in: where it starts, what there is of it, and whether it is an emoji.
+    fn completing(&self, cx: &App) -> Option<(usize, String, bool)> {
         let input = self.input.read(cx);
         let value = input.value();
-        let (at, query) = value.get(..input.cursor()).and_then(text::mention_query)?;
-        Some((at, query.to_owned()))
+        let before = value.get(..input.cursor())?;
+        if let Some((at, query)) = text::emoji_query(before) {
+            return (!self.caret_in_code(cx)).then(|| (at, query.to_ascii_lowercase(), true));
+        }
+        let (at, query) = text::mention_query(before)?;
+        Some((at, query.to_owned(), false))
     }
 
-    fn find_mention(&mut self, cx: &mut Context<Self>) {
+    fn find_suggestions(&mut self, cx: &mut Context<Self>) {
         self.suggest.clear();
+        self.pick = 0;
+        let Some((at, query, is_emoji)) = self.completing(cx) else { return };
+        self.suggest_at = at;
+        if is_emoji {
+            // Names that only hold the letters somewhere would turn `:DD` and Enter into 🖕.
+            let hits = emoji::search(&query, &cx.global::<Settings>().emoji, false).into_iter().take(8);
+            let row = |(e, name): (&'static emojis::Emoji, &str)| {
+                (format!("{e} "), e.as_str().into(), format!(":{name}:").into())
+            };
+            self.suggest = hits.map(row).collect();
+            return;
+        }
         if self.thread.kind == Kind::User || self.members.is_empty() {
             return;
         }
-        let Some((at, query)) = self.mention_here(cx) else { return };
         let query = text::fold(&query);
         let inner = format!(" {query}");
         let hit = |name: &str| name.starts_with(&query) || name.contains(&inner);
         let hits = self.members.iter().filter(|m| hit(&text::fold(&m.name)));
-        self.suggest = hits.take(6).map(|m| (m.id, m.name.clone())).collect();
-        self.suggest_at = at;
-        self.pick = 0;
+        let row = |m: &Contact| (format!("@{} ", m.name), SharedString::default(), format!("@{}", m.name).into());
+        self.suggest = hits.take(6).map(row).collect();
     }
 
-    /// Moves through the suggestions; returns false when there are none.
+    /// Whether the list still belongs to what the caret is in. A caret moved elsewhere closes it, and the key that
+    /// asked goes on to the field.
+    fn suggesting(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.suggest.is_empty() && self.completing(cx).is_none_or(|(at, ..)| at != self.suggest_at) {
+            self.suggest.clear();
+            cx.notify();
+        }
+        !self.suggest.is_empty()
+    }
+
+    /// Moves through the suggestions, when there are any.
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
-        let n = self.suggest.len();
-        if n > 0 {
-            self.pick = (self.pick as isize + by).rem_euclid(n as isize) as usize;
+        if self.suggesting(cx) {
+            let n = self.suggest.len() as isize;
+            self.pick = (self.pick as isize + by).rem_euclid(n) as usize;
             cx.stop_propagation();
             cx.notify();
         }
     }
 
-    fn accept_mention(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn accept(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let at = self.suggest_at;
+        let picked = self.suggest.get(i).cloned();
         self.suggest.clear();
-        if self.mention_here(cx).is_none_or(|(here, _)| here != at) {
+        let Some((insert, mark, _)) = picked else { return cx.notify() };
+        if self.completing(cx).is_none_or(|(here, ..)| here != at) {
             return cx.notify();
         }
+        self.put(at, insert, window, cx);
+        if !mark.is_empty() {
+            settings::used_emoji(&mark, cx);
+        }
+        cx.notify();
+    }
+
+    /// Puts `text` in place of what is between `at` and the caret.
+    fn put(&self, at: usize, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |i, cx| {
             let end = i.cursor();
             i.set_selected_range(at..end, cx);
-            i.replace(format!("@{name} "), window, cx);
+            i.replace(text, window, cx);
             i.focus(window, cx);
         });
-        cx.notify();
+    }
+
+    /// `:sob:` just closed with a `:` becomes 😭, as in Discord. Code is left alone.
+    fn emojify(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let i = self.input.read(cx);
+        let value = i.value();
+        let found = value.get(..i.cursor()).and_then(text::emoji_typed);
+        let Some((at, e)) = found.and_then(|(at, name)| Some((at, emoji::get(name)?))) else { return false };
+        if self.caret_in_code(cx) {
+            return false;
+        }
+        self.put(at, e.as_str().to_owned(), window, cx);
+        settings::used_emoji(e.as_str(), cx);
+        true
     }
 
     fn caret_in_code(&self, cx: &App) -> bool {
@@ -944,9 +990,15 @@ impl Chat {
         self.input.update(cx, |i, cx| i.set_decorations(marks, cx));
     }
 
-    fn typed(&mut self, cx: &mut Context<Self>) {
+    fn typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (value, caret) = self.input.read_with(cx, |i, _| (i.value(), i.cursor()));
+        let colon = text::typed_colon(&self.last, &value, caret);
+        self.last = value.clone();
+        // The emoji that replaces the name changes the field again, and the rest happens then.
+        if colon && self.emojify(window, cx) {
+            return;
+        }
         self.mark_code(cx);
-        let value = self.input.read(cx).value();
         let length = text::length(&value);
         if length == 0 {
             self.plain = false;
@@ -957,7 +1009,7 @@ impl Chat {
         }
         self.keep(cx);
         let before = self.suggest.len();
-        self.find_mention(cx);
+        self.find_suggestions(cx);
         if before + self.suggest.len() > 0 {
             cx.notify();
         }
@@ -972,12 +1024,8 @@ impl Chat {
         if !self.live {
             return;
         }
-        if let Some((_, name)) = self.suggest.get(self.pick).cloned() {
-            if self.mention_here(cx).is_some_and(|(at, _)| at == self.suggest_at) {
-                return self.accept_mention(&name, window, cx);
-            }
-            // The caret has left the name.
-            self.suggest.clear();
+        if self.suggesting(cx) {
+            return self.accept(self.pick, window, cx);
         }
         let mut text = self.input.read(cx).value().trim().to_owned();
         // Code left open is closed, or it would arrive as plain text with backticks.
@@ -1040,6 +1088,7 @@ impl Chat {
 
     fn clear_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.plain = false;
+        self.last = SharedString::default();
         self.input.update(cx, |i, cx| {
             i.set_value("", window, cx);
             i.focus(window, cx);
@@ -1093,6 +1142,7 @@ impl Chat {
         self.plain = true;
         let before = self.input.read(cx).value();
         let joined: SharedString = if before.trim().is_empty() { text } else { format!("{before}\n{text}").into() };
+        self.last = joined.clone();
         self.input.update(cx, |i, cx| {
             i.set_value(joined.clone(), window, cx);
             i.set_selected_range(joined.len()..joined.len(), cx);
@@ -1515,8 +1565,12 @@ impl Chat {
         let toggle = |p: Panel| {
             move |this: &mut Self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>| {
                 this.panel = if this.panel == Some(p) { None } else { Some(p) };
-                if this.panel == Some(Panel::Stickers) {
-                    this.open_stickers(window, cx);
+                // The keys go to the panel now, not to the list.
+                this.suggest.clear();
+                match this.panel {
+                    Some(Panel::Stickers) => this.open_stickers(window, cx),
+                    Some(Panel::Emoji) => this.open_emoji(window, cx),
+                    None => this.focus(window, cx),
                 }
                 cx.notify();
             }
@@ -1563,8 +1617,11 @@ impl Chat {
                 )
             })
             .when(length >= OFFER, |d| d.child(self.long_text_bar(length, cx)))
-            .when(!self.suggest.is_empty(), |d| d.child(self.mention_panel(cx)))
-            .when(panel == Some(Panel::Emoji), |d| d.child(self.emoji_panel(cx)))
+            .when(!self.suggest.is_empty(), |d| d.child(self.suggest_panel(cx)))
+            .children(self.emoji.as_ref().filter(|_| panel == Some(Panel::Emoji)).map(|e| {
+                let style = StyleRefinement::default().w_full().h(stickers::height(window));
+                e.0.clone().cached(style)
+            }))
             .children(self.stickers.as_ref().filter(|_| panel == Some(Panel::Stickers)).map(|s| {
                 let style = StyleRefinement::default().w_full().h(stickers::height(window));
                 s.0.clone().cached(style)
@@ -1605,9 +1662,9 @@ impl Chat {
                             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| this.step(-1, cx)))
                             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
                             .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
-                                if let Some((_, name)) = this.suggest.get(this.pick).cloned() {
+                                if this.suggesting(cx) {
                                     cx.stop_propagation();
-                                    this.accept_mention(&name, window, cx);
+                                    this.accept(this.pick, window, cx);
                                 }
                             }))
                             .capture_action(cx.listener(|this, _: &MovePageUp, window, cx| {
@@ -1806,65 +1863,41 @@ impl Chat {
             .into_any_element()
     }
 
-    fn mention_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn suggest_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let c = colors(cx);
-        let rows = self.suggest.iter().enumerate().map(|(i, (_, name))| {
-            let pick = name.clone();
+        let rows = self.suggest.iter().enumerate().map(|(i, (_, mark, label))| {
             div()
-                .id(("mention", i))
+                .id(("suggest", i))
                 .px_2()
                 .py_1()
                 .rounded_md()
+                .flex()
+                .items_center()
+                .gap_2()
                 .text_size(pt(13.))
                 .cursor_pointer()
                 .when(i == self.pick, |d| d.bg(c.selected))
                 .hover(|s| s.bg(c.hover))
-                .on_click(cx.listener(move |this, _, window, cx| this.accept_mention(&pick, window, cx)))
-                .child(format!("@{name}"))
+                .on_click(cx.listener(move |this, _, window, cx| this.accept(i, window, cx)))
+                .when(!mark.is_empty(), |d| d.child(div().text_size(pt(18.)).child(mark.clone())))
+                .child(label.clone())
         });
         div().flex().flex_col().children(rows).into_any_element()
     }
 
-    fn emoji_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let c = colors(cx);
-        let cell = |id: (&'static str, usize), e: String, cx: &mut Context<Self>| {
-            let insert = e.clone();
-            div()
-                .id(id)
-                .size(px(36.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_md()
-                .text_size(pt(21.))
-                .cursor_pointer()
-                .hover(|s| s.bg(c.hover))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.input.update(cx, |i, cx| {
-                        i.insert(insert.clone(), window, cx);
-                        i.focus(window, cx);
-                    });
-                    settings::used_emoji(&insert, cx);
-                }))
-                .child(e)
-        };
-        let recent = cx.global::<Settings>().emoji.clone();
-        let recent: Vec<_> = recent.into_iter().enumerate().map(|(i, e)| cell(("recent", i), e, cx)).collect();
-        let all = EMOJI.split_whitespace().enumerate();
-        let all: Vec<_> = all.map(|(i, e)| cell(("emoji", i), e.to_owned(), cx)).collect();
-        let line = !recent.is_empty();
-        let panel = div()
-            .id("emoji-panel")
-            .max_h(px(236.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when(line, |d| {
-                d.child(div().flex().flex_wrap().pb_1().border_b_1().border_color(c.border).children(recent))
-            })
-            .child(div().flex().flex_wrap().children(all));
-        appear("emoji-in", panel).into_any_element()
+    fn open_emoji(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (view, _) = self.emoji.get_or_insert_with(|| {
+            let view = cx.new(|cx| EmojiPanel::new(window, cx));
+            let sub = cx.subscribe_in(&view, window, |this, _, emoji::Pick(e): &emoji::Pick, window, cx| {
+                this.input.update(cx, |i, cx| {
+                    i.insert(*e, window, cx);
+                    i.focus(window, cx);
+                });
+                settings::used_emoji(e, cx);
+            });
+            (view, sub)
+        });
+        view.update(cx, |v, cx| v.open(window, cx));
     }
 
     fn open_stickers(&mut self, window: &mut Window, cx: &mut Context<Self>) {

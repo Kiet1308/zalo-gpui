@@ -7,6 +7,7 @@ mod chat;
 mod clipboard;
 mod code;
 mod doc;
+mod emoji;
 #[cfg(windows)]
 mod film;
 mod friend;

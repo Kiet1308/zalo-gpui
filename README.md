@@ -12,6 +12,7 @@
 - **Tin nhắn**: trả lời, chuyển tiếp, thu hồi, thả cảm xúc (xem ai đã thả), tìm trong cuộc trò chuyện, lấy lại tin nhắn bị lỡ khi tắt máy.
 - **Ảnh, video, tệp**: gửi nhiều ảnh thành lưới, phóng to ảnh, video phát ngay trong cửa sổ, gửi cả thư mục, tải tệp có tiếp tục khi bị ngắt, dán ảnh chụp màn hình.
 - **Tin nhắn thoại**, **sticker** (tất cả các bộ), lời mời kết bạn, nhóm.
+- **Emoji như Discord**: gõ `:sob:` là thành 😭, gõ `:wo` sẽ có gợi ý, Tab hoặc Enter để chọn. Bảng emoji có đủ gần 1900 cái, tìm theo tên, nhảy theo nhóm.
 - **Khối code** ```` ```rs ````, ```` ```js ````, ```` ```lua ````… có tô màu cú pháp. Trong ô nhập, khi đang viết code thì Enter sẽ xuống dòng, còn Ctrl+Enter mới gửi.
 - **Đọc tệp Markdown** ngay trong ứng dụng, và xem trước dòng đầu của tệp văn bản.
 - Ghim, ẩn, lưu trữ cuộc trò chuyện, tắt thông báo theo thời gian.

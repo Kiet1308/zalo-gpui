@@ -177,6 +177,37 @@ pub fn mention_query(before_cursor: &str) -> Option<(usize, &str)> {
     (starts_word && plausible && !query.ends_with(' ')).then_some((at, query))
 }
 
+/// The `:name` the text ends with, from two letters on as Discord does: where the colon is and what follows.
+pub fn emoji_query(before_cursor: &str) -> Option<(usize, &str)> {
+    let at = before_cursor.rfind(':')?;
+    let query = &before_cursor[at + 1..];
+    let named = query.len() >= 2 && query.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-'));
+    (named && colon_starts(before_cursor, at)).then_some((at, query))
+}
+
+/// A `:name:` that was just closed: where its first colon is, and the name.
+pub fn emoji_typed(before_cursor: &str) -> Option<(usize, &str)> {
+    let open = before_cursor.strip_suffix(':')?;
+    let at = open.rfind(':')?;
+    let name = &open[at + 1..];
+    (!name.is_empty() && colon_starts(open, at)).then_some((at, name))
+}
+
+/// Not inside a word, a time or a path, like `a:b`, `10:30` or `Vec::new`.
+fn colon_starts(s: &str, at: usize) -> bool {
+    s[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != ':')
+}
+
+/// Whether `new` is `old` with one `:` typed just before the caret. Only that turns a `:name:` into its emoji, so
+/// undoing it, pasting or deleting leave the text as it is.
+pub fn typed_colon(old: &str, new: &str, caret: usize) -> bool {
+    let Some(before) = caret.checked_sub(1) else { return false };
+    new.len() == old.len() + 1
+        && new.get(before..caret) == Some(":")
+        && new.get(..before) == old.get(..before)
+        && new.get(caret..) == old.get(before..)
+}
+
 /// `@Name` mentions as (user, position, length) in UTF-16 units, which is what the server counts in.
 pub fn mentions(text: &str, people: &[(u64, String)]) -> Vec<(u64, usize, usize)> {
     let mut out = vec![];
@@ -272,6 +303,40 @@ mod tests {
         assert_eq!(mention_query("@an "), None);
         assert_eq!(mention_query("@an\nx"), None);
         assert_eq!(mention_query("không có"), None);
+    }
+
+    #[test]
+    fn emoji_being_typed() {
+        assert_eq!(emoji_query("hi :woo"), Some((3, "woo")));
+        assert_eq!(emoji_query("😭:jo"), Some((4, "jo")));
+        assert_eq!(emoji_query(":+1"), Some((0, "+1")));
+        assert_eq!(emoji_query(":w"), None);
+        assert_eq!(emoji_query("10:30"), None);
+        assert_eq!(emoji_query("a:bc"), None);
+        assert_eq!(emoji_query(":so b"), None);
+        assert_eq!(emoji_query("http://x"), None);
+        assert_eq!(emoji_typed("ok :sob:"), Some((3, "sob")));
+        assert_eq!(emoji_typed(":x:"), Some((0, "x")));
+        assert_eq!(emoji_typed("::"), None);
+        assert_eq!(emoji_typed("a:sob:"), None);
+        assert_eq!(emoji_typed("lúc 10:30:"), None);
+        assert_eq!(emoji_typed("Vec::new:"), None);
+        assert_eq!(emoji_query("Vec::ne"), None);
+        assert_eq!(emoji_typed("a::b:"), None);
+    }
+
+    #[test]
+    fn only_a_typed_colon_closes_a_name() {
+        assert!(typed_colon("hi :sob", "hi :sob:", 8));
+        assert!(typed_colon("😭 :sob x", "😭 :sob: x", 10));
+        assert!(typed_colon("ạ", "ạ:", 4));
+        // Undoing 😭 back to `:sob:`, pasting, deleting.
+        assert!(!typed_colon("hi 😭", "hi :sob:", 8));
+        assert!(!typed_colon("", ":sob:", 5));
+        assert!(!typed_colon(":sob: x", ":sob:", 5));
+        assert!(!typed_colon("", "", 0));
+        // Never a panic in the middle of a character.
+        assert!(!typed_colon("ạ", "ạ:", 2));
     }
 
     #[test]

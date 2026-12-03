@@ -4,7 +4,7 @@ members = ["crates/core", "crates/desktop"]
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.5.2"
+version = "0.6.0"
 license = "MIT"
 edition = "2024"
 
